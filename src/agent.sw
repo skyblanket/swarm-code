@@ -2311,7 +2311,7 @@ fun run_turn(history, opts, step) {
                     turn_print(opts, "")
                     post_exec
                 } else {
-                    run_turn(post_exec, meter_opts, step + 1)
+                    run_turn(with_repeat_notice(post_exec, opts), meter_opts, step + 1)
                 }
             }
             }}
@@ -3088,6 +3088,21 @@ fun turn_print_above(lines) {
 # ALL display output goes through turn_print so wake turns (which
 # inherit 'wake_turn' in opts) land above the pinned prompt instead of
 # over it — Wave-1A only covered the prose path; tools scribbled.
+# If ToolGuardrails flagged a repeated call (same name+args+result 5
+# times, interleaving tolerated), inject ONE user message telling the
+# model to stop that call and change approach. Cleared on injection so
+# it doesn't re-fire every step; a NEW repeating call arms it again.
+fun with_repeat_notice(history, opts) {
+    tbl = map_get(opts, 'guardrails_table')
+    msg = if (tbl == nil) { nil } else { ets_get(tbl, 'repeat_notice') }
+    if (msg == nil) { history }
+    else {
+        ets_put(tbl, 'repeat_notice', nil)
+        turn_print(opts, "  " ++ UI.dim_text("⚠ you're repeating a call — nudging the model to change approach"))
+        list_append(history, LLM.new_message_user(to_string(msg)))
+    }
+}
+
 fun execute_all(tool_calls, history, opts) {
     if (length(tool_calls) == 0) { history }
     else {

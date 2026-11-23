@@ -90,6 +90,8 @@ fun main() {
         t_guardrail_identical_blocks(),
         t_guardrail_research_allowed(),
         t_guardrail_failure_halt(),
+        t_guardrail_repeat_interleaved(),
+        t_guardrail_repeat_varied_results(),
         t_subagent_blocked_tool(),
         t_tool_executor_noninteractive_ask_denied(),
         t_tool_executor_hardline_stays_denied(),
@@ -1091,18 +1093,55 @@ fun t_guardrail_research_allowed() {
 # halt_reason flag, which run_turn checks before the next LLM call.
 fun t_guardrail_failure_halt() {
     opts = guardrail_opts()
-    ToolGuardrails.observe_after(opts, "bash", "error: 1")
-    ToolGuardrails.observe_after(opts, "bash", "error: 2")
-    ToolGuardrails.observe_after(opts, "bash", "error: 3")
-    ToolGuardrails.observe_after(opts, "bash", "error: 4")
-    ToolGuardrails.observe_after(opts, "bash", "error: 5")
-    ToolGuardrails.observe_after(opts, "bash", "error: 6")
-    ToolGuardrails.observe_after(opts, "bash", "error: 7")
-    ToolGuardrails.observe_after(opts, "bash", "error: 8")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 1")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 2")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 3")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 4")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 5")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 6")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 7")
+    ToolGuardrails.observe_after(opts, "bash", "{}", "error: 8")
     table = map_get(opts, 'guardrails_table')
     halt = ets_get(table, 'halt_reason')
     ok = if (halt != nil && string_contains(to_string(halt), "8 consecutive") == 'true') { 'true' } else { 'false' }
     check("guardrail: 8 same-tool failures set halt_reason", ok)
+}
+
+# The identical-call brake (threshold 1) was escaped by a real swarm
+# that interleaved one grep between identical failing bash calls — the
+# streak reset every time and it burned ~1400 turns. Keying on
+# name+args+result (threshold 3) can't be escaped that way: the 5th
+# bash, interleaved or not, arms the repeat_notice.
+fun t_guardrail_repeat_interleaved() {
+    opts = guardrail_opts()
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"ls\"}", "[exit 2]\ncannot cd")
+    ToolGuardrails.observe_after(opts, "grep", "{\"pattern\":\"x\"}", "1 match")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"ls\"}", "[exit 2]\ncannot cd")
+    ToolGuardrails.observe_after(opts, "grep", "{\"pattern\":\"y\"}", "1 match")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"ls\"}", "[exit 2]\ncannot cd")
+    ToolGuardrails.observe_after(opts, "grep", "{\"pattern\":\"z\"}", "1 match")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"ls\"}", "[exit 2]\ncannot cd")
+    ToolGuardrails.observe_after(opts, "grep", "{\"pattern\":\"w\"}", "1 match")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"ls\"}", "[exit 2]\ncannot cd")
+    table = map_get(opts, 'guardrails_table')
+    notice = ets_get(table, 'repeat_notice')
+    ok = if (notice != nil && string_contains(to_string(notice), "same result") == 'true') { 'true' } else { 'false' }
+    check("guardrail: 5 identical call+result pairs, interleaved, set repeat_notice", ok)
+}
+
+# Same call, DIFFERENT results is progress, not a loop — the notice must
+# not fire (and the threshold must not overfire before the 5th).
+fun t_guardrail_repeat_varied_results() {
+    opts = guardrail_opts()
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"make\"}", "[exit 0]")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"make\"}", "[exit 2]\nerror")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"make\"}", "[exit 2]\nerror: two")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"make\"}", "[exit 2]\nerror: three")
+    ToolGuardrails.observe_after(opts, "bash", "{\"command\":\"make\"}", "[exit 2]\nerror: four")
+    table = map_get(opts, 'guardrails_table')
+    notice = ets_get(table, 'repeat_notice')
+    ok = if (notice == nil) { 'true' } else { 'false' }
+    check("guardrail: varied results never set repeat_notice", ok)
 }
 
 # Subagent toolset restriction: "task" is in the blocked list and
@@ -3927,8 +3966,8 @@ fun t_guardrail_counts_bash_exit_codes() {
     halted = ets_get(table, 'halt_reason')
     opts2 = guardrail_opts()
     fail_n(opts2, 7)
-    ToolGuardrails.observe_after(opts2, "bash", "[exit 0]\nok")
-    ToolGuardrails.observe_after(opts2, "bash", "[exit 1]\nfail")
+    ToolGuardrails.observe_after(opts2, "bash", "{}", "[exit 0]\nok")
+    ToolGuardrails.observe_after(opts2, "bash", "{}", "[exit 1]\nfail")
     t2 = map_get(opts2, 'guardrails_table')
     check("guardrail: 8 consecutive non-zero [exit N] bash results halt; [exit 0] resets",
           bool_and(if (halted != nil) { 'true' } else { 'false' },
@@ -3937,7 +3976,7 @@ fun t_guardrail_counts_bash_exit_codes() {
 
 fun fail_n(opts, n) {
     if (n > 0) {
-        ToolGuardrails.observe_after(opts, "bash", "[exit 1]\nsomething failed")
+        ToolGuardrails.observe_after(opts, "bash", "{}", "[exit 1]\nsomething failed")
         fail_n(opts, n - 1)
     }
 }

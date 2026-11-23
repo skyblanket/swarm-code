@@ -166,6 +166,6 @@ fun permission_gate(name, args, opts) {
 fun postflight(name, args, result, opts) {
     Hooks.run_post_tool(name, result, 0, opts)
     Config.run_hooks("PostToolUse", name, json_encode(args), opts)
-    ToolGuardrails.observe_after(opts, to_string(name), to_string(result))
+    ToolGuardrails.observe_after(opts, to_string(name), json_encode(args), to_string(result))
     'ok'
 }
