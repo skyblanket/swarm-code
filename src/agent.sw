@@ -93,7 +93,11 @@ fun parse_budget_env(s, i, acc, saw_digit) {
     }
 }
 
-fun session_dir() { getenv("HOME") ++ "/.swarm-code/sessions" }
+fun session_dir() {
+    env = getenv("SWARM_CODE_SESSION_DIR")
+    if (env == nil || string_trim(to_string(env)) == "") { getenv("HOME") ++ "/.swarm-code/sessions" }
+    else { string_trim(to_string(env)) }
+}
 
 # ============================================================
 # Crash-recovery journal
