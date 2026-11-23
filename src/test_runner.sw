@@ -324,6 +324,8 @@ fun main() {
         t_profile_override_keeps_chat_template_kwargs(),
         t_model_override_keeps_active_profile(),
         t_system_prompt_follows_wire_format(),
+        # --- structured tool_calls arrive whatever format was sent ---
+        t_response_tools_takes_native_in_inband_mode(),
         # --- browser_screenshot goes through the write guard ---
         t_browser_screenshot_path_guard(),
         # --- swarm-code trust ---
@@ -4272,6 +4274,24 @@ fun t_system_prompt_follows_wire_format() {
                             bool_not(string_contains(as_inband, "=== TOOL USE ==="))),
                    bool_and(string_contains(as_native, "=== TOOL USE ==="),
                             bool_not(string_contains(as_native, "TOOL-CALLING PROTOCOL")))))
+}
+
+# A reply can carry structured tool_calls even when the request was built in
+# inband mode — the auto-detect only picks the sending side. The old code
+# read `content` alone and saw a silent turn.
+fun t_response_tools_takes_native_in_inband_mode() {
+    native = "{\"choices\": [{\"message\": {\"content\": null, \"tool_calls\": [{\"id\": \"c1\", \"function\": {\"name\": \"bash\", \"arguments\": \"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}"
+    plain = "{\"choices\": [{\"message\": {\"content\": \"just prose\"}}]}"
+    n = LLM.response_tools(native, "")
+    t = LLM.response_tools(plain, "hi\ncall:bash{\"command\":\"pwd\"}")
+    n_tc = map_get(n, 'tool_calls')
+    t_tc = map_get(t, 'tool_calls')
+    ok = bool_and3(
+        if (n_tc != nil && length(n_tc) == 1) { 'true' } else { 'false' },
+        bool_and(string_contains(to_string(map_get(hd(n_tc), 'name')), "bash"),
+                 if (t_tc != nil && length(t_tc) == 1) { 'true' } else { 'false' }),
+        string_contains(to_string(map_get(hd(t_tc), 'name')), "bash"))
+    check("response_tools: structured tool_calls win over the detected format; markers still parse", ok)
 }
 
 # browser_screenshot wrote wherever the model pointed it, around PathGuard.

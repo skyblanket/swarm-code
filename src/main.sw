@@ -832,6 +832,11 @@ fun find_key_by_string(keys, values, target) {
 # Decide tool_format from endpoint. Public cloud providers support
 # OpenAI-native function calling → 'native'. Local/private Gemma boxes
 # get the in-band text protocol → 'inband'. Override via env if needed.
+#
+# This picks the SENDING side only. llm.sw response_tools() reads structured
+# tool_calls out of any reply, whatever format was chosen, so a wrong guess
+# here costs the model its tool docs' style, not its calls — the auto-detect
+# is no longer the thing that killed loopback runs.
 fun detect_tool_format(endpoint) {
     if (string_contains(endpoint, "moonshot") == 'true') { 'native' }
     else { if (string_contains(endpoint, "z.ai") == 'true') { 'native' }

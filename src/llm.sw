@@ -54,7 +54,8 @@ export [
     retarget_system_prompt,
     inject_context_status, build_status_string,
     routed_collect, maybe_large_context_hint,
-    context_window_tokens, context_budget_tokens, budget_for_window
+    context_window_tokens, context_budget_tokens, budget_for_window,
+    response_tools, extract_tool_calls
 ]
 
 # ============================================================
@@ -1986,12 +1987,18 @@ fun chat_native(messages, opts) {
                     choice0 = hd(choices)
                     msg_obj = map_get(choice0, 'message')
                     raw_content = map_get(msg_obj, 'content')
-                    raw_tool_calls = map_get(msg_obj, 'tool_calls')
                     # Content is used verbatim: the runtime already decodes \uXXXX
                     # escapes. (A u003c -> "<" "repair" pass left over from an old
                     # runtime bug turned "\u003c" in code into "\<" and mangled
                     # prose that mentions such escapes.)
                     prose_raw = if (raw_content == nil) { "" } else { to_string(raw_content) }
+                    # Format-agnostic receive — the structured channel when
+                    # the server sends it, text markers otherwise. The
+                    # truncation/interrupt checks below stay on raw_content,
+                    # the runtime's marker-bearing string.
+                    parsed = response_tools(resp, prose_raw)
+                    prose_raw = map_get(parsed, 'content')
+                    tool_calls = map_get(parsed, 'tool_calls')
                     # Length-truncation recovery: when the server stops on
                     # max_tokens with an empty content but populated
                     # reasoning_content (Kimi K2 thinking mid-stream), we'd
@@ -2010,7 +2017,6 @@ fun chat_native(messages, opts) {
                         "[truncated due to length — model's reasoning surfaced below]\n\n" ++
                             to_string(reason_text) ++ "\n\n" ++ string_trim(to_string(prose_raw))
                     } else { prose_raw }
-                    tool_calls = api_tool_calls_to_internal(raw_tool_calls, [])
 
                     # F4: signal length-truncation to the agent layer. With slice
                     # C threading the body out, finish_reason may now be present;
@@ -2018,13 +2024,13 @@ fun chat_native(messages, opts) {
                     # escalate max_tokens / inject a smaller-edits recovery nudge.
                     fin = extract_finish_reason(resp)
                     truncated = if (fin == "length") { 'true' }
-                                else { if (string_contains(to_string(prose_raw),
+                                else { if (string_contains(to_string(raw_content),
                                           "[Response truncated at max_tokens") == 'true') { 'true' }
                                 else { 'false' }}
                     # ESC landed mid-stream (the runtime appends the marker; the
                     # sync path still hands back the tool calls streamed so far,
                     # arguments possibly cut mid-string). run_turn must not run them.
-                    interrupted = stream_interrupted(prose_raw)
+                    interrupted = stream_interrupted(raw_content)
 
                     had_tools = if (length(tool_calls) > 0) { 'true' } else { 'false' }
                     Log.llm_response(latency, string_length(prose), had_tools)
@@ -2176,10 +2182,13 @@ fun chat_inband(messages, opts) {
             reason_text = extract_reasoning(resp)
             record_reasoning(opts, reason_text)
 
-            # Verbatim, like chat_native — the runtime already decoded \uXXXX, so
-            # a JSON escape the model put INSIDE call:NAME{...} arguments
+            # Format-agnostic receive: an endpoint auto-detected as inband
+            # can still answer on the structured tool_calls channel (see
+            # response_tools). Text markers stay the fallback, decoded
+            # verbatim like chat_native: the runtime already decoded \uXXXX,
+            # so a JSON escape the model put INSIDE call:NAME{...} arguments
             # (\u003c for "<") is decoded once, by the arguments' own parse.
-            parsed = parse_inband_tool_calls(to_string(raw_content))
+            parsed = response_tools(resp, raw_content)
             prose_raw = map_get(parsed, 'content')
             tool_calls = map_get(parsed, 'tool_calls')
 
@@ -2423,16 +2432,9 @@ fun chat_for_subagent(messages, opts, target_pid, name) {
                 msg_obj = map_get(choice0, 'message')
                 raw_content = map_get(msg_obj, 'content')
                 prose_raw = if (raw_content == nil) { "" } else { to_string(raw_content) }
-                tool_format = map_get(opts, 'tool_format')
-                result_map = if (tool_format == 'native') {
-                    %{
-                        content: prose_raw,
-                        tool_calls: api_tool_calls_to_internal(
-                            map_get(msg_obj, 'tool_calls'), [])
-                    }
-                } else {
-                    parse_inband_tool_calls(prose_raw)
-                }
+                # Same format-agnostic receive as chat/chat_inband — a
+                # subagent's reply is not format-gated.
+                result_map = response_tools(resp, prose_raw)
                 tcs_len = length(map_get(result_map, 'tool_calls'))
                 had_tools = if (tcs_len > 0) { 'true' } else { 'false' }
                 Log.llm_response(latency, string_length(prose_raw), had_tools)
@@ -2475,6 +2477,42 @@ fun extract_content_impl(resp_body, silent) {
                 else { map_get(msg_obj, 'content') }
             }}
         }
+    }
+}
+
+# Format-agnostic receive. opts.tool_format (main.sw auto-detects it from
+# the endpoint, SWARM_CODE_TOOL_FORMAT overrides it) picks the SENDING side
+# only: a `tools` array plus native tool docs, or prose tool docs. The
+# RECEIVING side is a fact in the reply, not a guess — a local server can
+# answer on either channel, and edge0 switches with prompt length (inband
+# markers on a short prompt, native tool_calls on a long card prompt).
+# Reading only `content` in inband mode dropped every call: the agent saw a
+# silent turn, and a headless card exited {"status":"error"} after one LLM
+# call with all of its work sitting unread in the response. So: take the
+# structured channel whenever the reply carries it; text markers are the
+# fallback.
+fun response_tools(resp_body, raw_content) {
+    raw = extract_tool_calls(resp_body)
+    if (raw != nil && length(raw) > 0) {
+        %{content: to_string(raw_content), tool_calls: api_tool_calls_to_internal(raw, [])}
+    } else {
+        parse_inband_tool_calls(to_string(raw_content))
+    }
+}
+
+# choices[0].message.tool_calls as the server sent it — nil when absent.
+fun extract_tool_calls(resp_body) {
+    decoded = json_decode(resp_body)
+    if (decoded == nil) { nil }
+    else {
+        choices = map_get(decoded, 'choices')
+        if (choices == nil) { nil }
+        else { if (length(choices) == 0) { nil }
+        else {
+            msg_obj = map_get(hd(choices), 'message')
+            if (msg_obj == nil) { nil }
+            else { map_get(msg_obj, 'tool_calls') }
+        }}
     }
 }
 
