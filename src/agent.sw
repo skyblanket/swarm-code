@@ -2505,9 +2505,9 @@ fun run_turn(history, opts, step) {
         bump_counter(hist_opts, 'turns')
         # The same line the model is handed (LLM.status_line), so a stall or a
         # full context is visible to whoever is watching, not only to the agent.
-        # Headless stdout is the captured result — keep it clean; --json carries
-        # these numbers.
-        if (map_get(hist_opts, 'headless') != 'true' && map_get(hist_opts, 'wake_turn') != 'true') {
+        # Headless stdout was diverted to stderr (main.sw's stdout_to_stderr),
+        # so the line lands in the transcript, never in the --json result.
+        if (map_get(hist_opts, 'wake_turn') != 'true' && map_get(hist_opts, 'is_subagent') != 'true') {
             turn_print(hist_opts, "  " ++ UI.dim_text(LLM.status_line(hist_send, hist_opts)))
         }
         result = LLM.chat(hist_send, opts)
