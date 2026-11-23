@@ -52,9 +52,6 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         profile_to_override]
 
-# Maximum tool-call rounds per user turn.
-fun max_steps() { 200 }
-
 # ------------------------------------------------------------
 # Context budget — token-based, sourced from server usage
 # ------------------------------------------------------------
@@ -2115,10 +2112,6 @@ fun stub_if_large(m) {
 }
 
 fun run_turn(history, opts, step) {
-    if (step >= max_steps()) {
-        turn_print(opts, UI.warn_text("[warn] max tool steps reached"))
-        history
-    } else {
         # Fatal guardrail halt — set by ToolGuardrails.observe_after
         # when the same tool has failed 8 times in a row. Surface it
         # to the user, clear the flag so the next user turn isn't
@@ -2159,15 +2152,7 @@ fun run_turn(history, opts, step) {
             } else { trimmed }
         } else { history }
 
-        # Soft ceiling — one-shot nudge at 90% of max_steps so the model
-        # wraps up gracefully instead of being cut off mid-flight at the
-        # hard cap (which it otherwise only discovers after the fact).
-        hist_send = if (step == (max_steps() * 9) / 10) {
-            list_append(working_hist, LLM.new_message_user(
-                "[system notice] You have used " ++ to_string(step) ++ " of " ++
-                to_string(max_steps()) ++ " tool steps for this turn. Finish up now: " ++
-                "complete the immediate action, then summarize progress and stop."))
-        } else { working_hist }
+        hist_send = working_hist
 
         result = LLM.chat(hist_send, opts)
         debug_env = getenv("SWARM_CODE_DEBUG")
@@ -2328,7 +2313,6 @@ fun run_turn(history, opts, step) {
             }}
         }
         }
-    }
 }
 
 # ------------------------------------------------------------
