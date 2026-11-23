@@ -325,11 +325,14 @@ fun main() {
         t_headless_result_reports_usage(),
         # --- the compaction backstop ---
         t_backstop_ceiling_math(),
+        t_backstop_ceiling_reads_the_current_history(),
         t_backstop_notes_ask_names_sections(),
         t_backstop_reads_queued_compact(),
         t_backstop_notes_from_prose(),
         # --- compact(notes): the model's own compaction ---
         t_compact_notes_sections_required(),
+        t_compact_notes_inline_headings(),
+        t_compact_notes_error_has_no_leading_separator(),
         t_compact_rebuild_order(),
         t_compact_notes_file_keeps_history(),
         t_compact_journal_round_trip(),
@@ -4273,6 +4276,19 @@ fun t_usage_totals_sum_per_reply() {
           eqs(map_get(no_tbl, 'prompt_tokens'), 0))
 }
 
+# The ceiling is decided on the history we are ABOUT to send, and on nothing
+# else. A subagent opts out (it cannot call compact), and the previous reply's
+# server count never decides it — that number described a history a rebuild
+# already replaced, and keeping it as the trigger made one compact fire twice.
+fun t_backstop_ceiling_reads_the_current_history() {
+    # est at the ceiling on a 100k budget, 85% default.
+    on = Agent.at_compact_ceiling(85000, 100000, %{})
+    off = Agent.at_compact_ceiling(84999, 100000, %{})
+    sub_off = Agent.at_compact_ceiling(99000, 100000, %{is_subagent: 'true'})
+    check("backstop: the ceiling reads the current history, and a subagent never trips it",
+          bool_and(on == 'true', bool_and(off == 'false', sub_off == 'false')))
+}
+
 # ------------------------------------------------------------
 # The --json result line
 # ------------------------------------------------------------
@@ -4403,9 +4419,39 @@ fun t_compact_notes_sections_required() {
     check("compact notes: complete notes pass; blank/partial fail naming the missing headings", ok)
 }
 
-# The rebuilt context is exactly: system, the task, the last turn verbatim,
-# then the notes and git diff --stat. Nothing else — a rebuilt context that
-# quietly keeps the old turns pays the same prefill it was meant to drop.
+# Real models put the content on the heading line — "## Goal — write the
+# endpoint". Rejecting that told them every heading was missing when all six
+# were there, and the ceiling kept firing on notes that only differed in
+# punctuation.
+# Real models put the content on the heading line - "## Goal — write
+# the endpoint". Rejecting that told them every heading was missing when all
+# six were there, and the ceiling kept firing on notes that only differed in
+# punctuation.
+fun t_compact_notes_inline_headings() {
+    inline = "## Goal — finish the endpoint\n\n## Done — wrote it\n\n## Files — src/x.sw\n\n## Hypothesis — it works\n\n## Errors — none\n\n## Next — commit"
+    with_colon = "## Goal: finish\n## Done: wrote\n## Files: x\n## Hypothesis: y\n## Errors: none\n## Next: commit"
+    plain = "## Goal\nfinish\n\n## Done\nwrote\n\n## Files\nx\n\n## Hypothesis\ny\n\n## Errors\nnone\n\n## Next\ncommit"
+    partial = "## Goal — finish\n\n## Done — wrote it\n\n## Files — src/x.sw"
+    full_ok = bool_and(bool_and(Tools.notes_ok(inline) == 'true', Tools.notes_ok(with_colon) == 'true'),
+               Tools.notes_ok(plain) == 'true')
+    names_what_is_missing = bool_and(Tools.notes_ok(partial) == 'false',
+                          string_contains(Tools.notes_error(partial), "Hypothesis") == 'true')
+    check("compact notes: a heading and its text may share a line, and a partial set names what is missing",
+          bool_and(full_ok, names_what_is_missing))
+}
+
+# The live run's error string read "incomplete (; , missing headings: —)":
+# join_secs treated its separator argument as the running accumulator, so the join
+# began holding "; " and prefixed its first element with it too.
+fun t_compact_notes_error_has_no_leading_separator() {
+    err = Tools.notes_error("## Goal\ncontent\n\n## Done\n\n## Files\ncontent\n\n## Hypothesis\ncontent\n\n## Errors\ncontent\n\n## Next\ncontent")
+    says_so = string_contains(err, "nothing under them") == 'true'
+    clean = bool_and(string_contains(err, "(; ") == 'false',
+             string_contains(err, "Done") == 'true')
+    check("compact notes: an incomplete-notes error never starts its list with a separator",
+          bool_and(says_so, clean))
+}
+
 fun t_compact_rebuild_order() {
     h = [LLM.new_message_system("SYS"),
          LLM.new_message_user("TASK: card twelve"),
