@@ -552,6 +552,16 @@ fun run_headless(opts, system_prompt_text, prompt, json_mode) {
     run_id = uuid()
     opts_h = map_put(map_put(opts_journal, 'headless', 'true'), 'run_id', run_id)
 
+    # Wall clock plus the counters the --json result line reports. They live
+    # in a table the loop can see (run_turn passes the SAME opts map on every
+    # recursion), so they count THIS run's work whatever the resumed journal
+    # held.
+    run_start_ms = timestamp()
+    counters = ets_new()
+    ets_put(counters, 'turns', 0)
+    ets_put(counters, 'compactions', 0)
+    opts_h = map_put(opts_h, 'run_counters', counters)
+
     final_history = route_input(prompt, history, opts_h)
     journal_sync(opts_h, final_history)
 
@@ -562,8 +572,7 @@ fun run_headless(opts, system_prompt_text, prompt, json_mode) {
          else { if (is_slash_prompt(prompt) == 'true') { 'true' } else { 'false' } }
     result_fd = map_get(opts, 'result_fd')
     if (json_mode == 'true') {
-        status = if (ok == 'true') { "ok" } else { "error" }
-        emit_result(result_fd, json_encode(%{status: status, summary: last_text}))
+        emit_result(result_fd, headless_result(ok, last_text, opts_h, run_start_ms))
     } else {
         # Diverted (piped) stdout gets the final answer; a terminal already
         # showed it streamed.
@@ -575,6 +584,40 @@ fun run_headless(opts, system_prompt_text, prompt, json_mode) {
 
 # Write the headless result line to the real stdout (result_fd, set when
 # main diverted stdout to stderr), or plain print when nothing was diverted.
+# The --json line: the answer plus what the run actually cost, so the swarm
+# layer can pace and bill without guessing. The token counts are the SUM of
+# the server's per-reply usage over every LLM call this process made
+# (LLM.usage_totals); turns and compactions are counted by the loop in
+# run_counters; wall_s is real elapsed time, whole seconds.
+fun headless_result(ok, last_text, opts, run_start_ms) {
+    status = if (ok == 'true') { "ok" } else { "error" }
+    totals = LLM.usage_totals(opts)
+    counters = map_get(opts, 'run_counters')
+    elapsed_s = (timestamp() - run_start_ms) / 1000
+    %{status: status, summary: last_text,
+      prompt_tokens: map_get(totals, 'prompt_tokens'),
+      completion_tokens: map_get(totals, 'completion_tokens'),
+      total_tokens: map_get(totals, 'total_tokens'),
+      turns: counter_of(counters, 'turns'),
+      compactions: counter_of(counters, 'compactions'),
+      wall_s: elapsed_s}
+}
+
+fun counter_of(counters, key) {
+    if (counters == nil) { 0 }
+    else {
+        v = ets_get(counters, key)
+        if (v == nil) { 0 } else { v }
+    }
+}
+
+# Bump a run counter; a no-op when the run has none (a subagent's opts).
+fun bump_counter(opts, key) {
+    counters = map_get(opts, 'run_counters')
+    if (counters == nil) { 'ok' }
+    else { ets_put(counters, key, counter_of(counters, key) + 1) }
+}
+
 fun emit_result(result_fd, s) {
     if (result_fd != nil && result_fd >= 0) { fd_write(result_fd, s ++ "\n") }
     else { print(s) }
@@ -2142,6 +2185,7 @@ fun run_turn(history, opts, step) {
         working_hist = if (over_budget == 'true') {
             turn_print(opts, "  " ++ UI.dim_text("(context at ~" ++ to_string(effective) ++ " / " ++
                   to_string(budget_t) ++ " tokens, compacting)"))
+            bump_counter(opts, 'compactions')
             # F3b: pure-string mechanical trim tier FIRST — oldest-first, stub
             # oversized tool/user content. No LLM call (compaction itself needs
             # a working call, which fails in the same prefill regime). Only fall
@@ -2158,6 +2202,9 @@ fun run_turn(history, opts, step) {
 
         hist_send = working_hist
 
+        # One LLM call this run — the --json result line reports it. (A
+        # subagent's opts carry no counters, so this is a no-op there.)
+        bump_counter(opts, 'turns')
         result = LLM.chat(hist_send, opts)
         debug_env = getenv("SWARM_CODE_DEBUG")
         if (debug_env == "1" && result != nil) {

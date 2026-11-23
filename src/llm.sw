@@ -55,7 +55,7 @@ export [
     inject_context_status, build_status_string,
     routed_collect, maybe_large_context_hint,
     context_window_tokens, context_budget_tokens, budget_for_window,
-    response_tools, extract_tool_calls
+    response_tools, extract_tool_calls, usage_totals
 ]
 
 # ============================================================
@@ -2576,6 +2576,16 @@ fun record_usage(opts, usage) {
             ets_put(table, 'prompt_tokens', pt)
             ets_put(table, 'completion_tokens', ct)
             ets_put(table, 'total_tokens', tt)
+            # Running sum over every reply this process received — the
+            # single keys above hold the LAST reply (that is what the
+            # context meter reads). Headless --json reports the sum: a
+            # card's real cost, not its last turn.
+            ets_put(table, 'usage_prompt_sum',
+                    run_of(ets_get(table, 'usage_prompt_sum')) + usage_of(pt))
+            ets_put(table, 'usage_completion_sum',
+                    run_of(ets_get(table, 'usage_completion_sum')) + usage_of(ct))
+            ets_put(table, 'usage_total_sum',
+                    run_of(ets_get(table, 'usage_total_sum')) + usage_of(tt))
             'ok'
         }
     }
@@ -2585,6 +2595,31 @@ fun last_prompt_tokens(opts) {
     table = map_get(opts, 'llm_stats_table')
     if (table == nil) { nil } else { ets_get(table, 'prompt_tokens') }
 }
+
+# The server's usage summed over every reply this process received.
+# prompt_tokens per reply already includes the whole prior context, so this
+# grows quadratically over a long run — that is what a server charges, and
+# what the swarm layer paces on. Zero for a reply whose usage the server
+# dropped (some OpenAI-compat servers do on truncation), never estimated.
+fun usage_totals(opts) {
+    table = map_get(opts, 'llm_stats_table')
+    if (table == nil) {
+        %{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0}
+    } else {
+        %{prompt_tokens: run_of(ets_get(table, 'usage_prompt_sum')),
+          completion_tokens: run_of(ets_get(table, 'usage_completion_sum')),
+          total_tokens: run_of(ets_get(table, 'usage_total_sum'))}
+    }
+}
+
+# An int, or 0 for nil / a non-number a server might send.
+fun run_of(v) {
+    n = to_int(v)
+    if (n == nil) { 0 } else { n }
+}
+
+# A usage field as an int (a server can send null for one of them).
+fun usage_of(v) { run_of(v) }
 
 fun record_reasoning(opts, reason_text) {
     table = map_get(opts, 'llm_stats_table')

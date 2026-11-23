@@ -316,6 +316,8 @@ fun main() {
         t_compact_split_pair_boundary(),
         t_compact_nothing_old_is_noop(),
         t_compact_failed_summary_keeps_history(),
+        # --json reports real usage, summed from the server
+        t_usage_totals_sum_per_reply(),
         # --- a fatal 4xx keeps completed work; context overflow retries ---
         t_context_overflow_detection(),
         t_mech_trim_protects_live_user(),
@@ -4179,6 +4181,26 @@ fun t_compact_failed_summary_keeps_history() {
     out = Agent.compact_history(h, dead_llm_opts())
     check("compact_history: failed summarizer → history unchanged, nothing elided",
           bool_and(eqs(length(out), 31), eqs(out, h)))
+}
+
+# --json usage: the sum over every reply's server-reported usage, not the
+# last reply's, and not an estimate. A reply whose usage the server dropped
+# adds nothing; one with a null field adds that field's zero.
+fun t_usage_totals_sum_per_reply() {
+    tbl = ets_new()
+    o = map_put(dead_llm_opts(), 'llm_stats_table', tbl)
+    LLM.record_usage(o, %{prompt_tokens: 100, completion_tokens: 10, total_tokens: 110})
+    LLM.record_usage(o, %{prompt_tokens: 200, completion_tokens: 20, total_tokens: 220})
+    LLM.record_usage(o, nil)
+    LLM.record_usage(o, %{prompt_tokens: nil, completion_tokens: 5, total_tokens: nil})
+    tot = LLM.usage_totals(o)
+    check("usage_totals: sums every reply's usage, skips a dropped one, nil field is 0",
+          bool_and3(eqs(map_get(tot, 'prompt_tokens'), 300),
+                    eqs(map_get(tot, 'completion_tokens'), 35),
+                    eqs(map_get(tot, 'total_tokens'), 330)))
+    no_tbl = LLM.usage_totals(dead_llm_opts())
+    check("usage_totals: no stats table is zero, not nil",
+          eqs(map_get(no_tbl, 'prompt_tokens'), 0))
 }
 
 # ------------------------------------------------------------
