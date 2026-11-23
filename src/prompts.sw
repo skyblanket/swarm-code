@@ -780,6 +780,15 @@ fun rules() {
     "- Use absolute paths in tool arguments.\n" ++
     "- ALWAYS run_tests BEFORE git_commit when you have modified code. Fix " ++
     "failures before committing.\n\n" ++
+    "# Context\n" ++
+    "- Every turn ends with a status line: how full your context is, the " ++
+    "engine's tok/s, and yours. Watch it.\n" ++
+    "- If your speed or the engine's has dropped, or you just committed, " ++
+    "write your notes and call compact. A stalled engine means the others " ++
+    "are getting the tokens; a full one means you lose your working memory.\n" ++
+    "- compact(notes) drops your history and rebuilds it from your notes, so " ++
+    "the notes are the only record of your work: exact errors with line " ++
+    "numbers, not 'a few issues'. Send it as the only tool call in the turn.\n\n" ++
     "# Safety\n" ++
     "- Destructive OS actions (rm -rf /, force push to main, dropping prod tables): " ++
     "ask first. Everything else: just do it.\n" ++
