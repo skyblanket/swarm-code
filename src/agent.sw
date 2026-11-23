@@ -52,7 +52,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
         compact_at_percent, compact_ceiling, at_compact_ceiling, notes_ask, queued_compact_notes,
-        notes_from_text, headless_result, profile_to_override]
+        notes_from_text, rebuild_floor_tokens, headless_result, profile_to_override]
 
 # ------------------------------------------------------------
 # Context budget — token-based, sourced from server usage
@@ -110,6 +110,23 @@ fun compact_ceiling(budget_t) { (budget_t * compact_at_percent()) / 100 }
 fun at_compact_ceiling(est, budget_t, opts) {
     if (map_get(opts, 'is_subagent') == 'true') { 'false' }
     else { if (est >= compact_ceiling(budget_t)) { 'true' } else { 'false' }}
+}
+
+# The smallest context a rebuild can produce: the system prompt plus the notes
+# the ask demands. When THIS is at or over the ceiling, compacting can never
+# clear it — the ceiling sits below what the conversation costs to exist, and
+# asking for notes would ask forever.
+#
+# A rebuild also carries the task, the last turn and git diff --stat, so this
+# underestimates on purpose: git diff --stat is the one part whose size we
+# cannot bound, and underestimating only keeps a ceiling looking usable a
+# little longer — the size guard in run_turn still catches a real overflow.
+fun rebuild_floor_tokens(opts) {
+    sp = map_get(opts, 'system_prompt')
+    ask = notes_ask()
+    head = if (sp == nil) { [LLM.new_message_user(ask)] }
+           else { [LLM.new_message_system(to_string(sp)), LLM.new_message_user(ask)] }
+    approx_tokens(head)
 }
 
 # The ask. The headings are spelled out because the notes are what survives,
@@ -205,7 +222,9 @@ fun force_compact(history, opts) {
         if (prose != "") {
             harness_compact(history, prose, opts, "the harness used the notes you wrote")
         } else {
-            turn_print(opts, "  " ++ UI.dim_text("(at the ceiling with no notes to rebuild from — trimming)"))
+            # Nothing was rebuilt, and nothing trims here — the size guard in
+            # run_turn trims, and only past the budget.
+            turn_print(opts, "  " ++ UI.dim_text("(at the ceiling with no notes to rebuild from — nothing compacted)"))
             nil
         }
     }
@@ -2484,9 +2503,27 @@ fun run_turn(history, opts, step) {
         # The ceiling reads the CURRENT history (est), not the last reply's
         # server count; the conservative max() stays on over_budget below,
         # where a too-large request is the real cost.
+        ceiling = compact_ceiling(budget_t)
         at_ceiling = at_compact_ceiling(est, budget_t, opts)
+        # A ceiling a rebuild can never reach is not a compaction trigger, it
+        # is a misconfiguration. SWARM_CODE_COMPACT_AT=18 on a 26k budget put
+        # the ceiling at 4.7k while the system prompt alone is ~5k: the harness
+        # asked for notes, the model kept working instead, and every turn
+        # reported a trim it never did. Name it once and leave the size guard
+        # below to do its job.
+        ceiling_unusable = if (at_ceiling != 'true') { 'false' }
+                           else { if (rebuild_floor_tokens(opts) >= ceiling) { 'true' } else { 'false' }}
         asked = map_get(opts, 'compact_asked')
-        backstop = if (at_ceiling != 'true') { nil }
+        warned = map_get(opts, 'ceiling_warned')
+        warned_once = if (ceiling_unusable == 'true' && warned != 'true') {
+            turn_print(opts, "  " ++ UI.dim_text("(the " ++ to_string(compact_at_percent()) ++
+                  "% ceiling is " ++ to_string(ceiling) ++ " tokens, under the " ++
+                  to_string(rebuild_floor_tokens(opts)) ++ " a rebuilt context needs. " ++
+                  "compact can never clear it: raise SWARM_CODE_COMPACT_AT or the " ++
+                  "window. Leaving it to the size guard.)"))
+            map_put(opts, 'ceiling_warned', 'true')
+        } else { opts }
+        backstop = if (at_ceiling != 'true' || ceiling_unusable == 'true') { nil }
                    else { if (asked == 'true') {
                 # Already asked and still at the ceiling — the model answered
                 # with prose instead of the call, or the ask landed mid-batch.
@@ -2500,7 +2537,8 @@ fun run_turn(history, opts, step) {
                     journal_sync(opts, asked_hist)
                     asked_hist
                 }}
-        did_ask = if (at_ceiling == 'true' && asked != 'true') { 'true' } else { 'false' }
+        did_ask = if (at_ceiling == 'true' && ceiling_unusable != 'true' && asked != 'true') { 'true' }
+                  else { 'false' }
         # backstop nil = nothing to do, so the mechanical guard runs unchanged.
         working_hist = if (backstop != nil) { backstop } else { if (over_budget == 'true') {
             turn_print(opts, "  " ++ UI.dim_text("(context at ~" ++ to_string(effective) ++ " / " ++
@@ -2520,30 +2558,30 @@ fun run_turn(history, opts, step) {
             } else { trimmed }
         } else { history }}
 
-        # The flag rides on opts, which every recursion below passes on. The
-        # ask sets it; a rebuild — the backstop's own force_compact, or a
-        # compact call the model ran this turn — clears it, because the ceiling
-        # it answered is gone. Without the clear one early compaction silenced
-        # the backstop for the rest of the run.
+        # The flag rides on opts, which every recursion below passes on. A
+        # misconfigured ceiling carries its warning; the ask sets the flag; a
+        # rebuild — the backstop's own force_compact, or a compact call the
+        # model ran this turn — clears it, because the ceiling it answered is
+        # gone. Without the clear one early compaction silenced the backstop
+        # for the rest of the run.
         rebuilt_here = if (backstop != nil && length(backstop) < length(history)) { 'true' }
                        else { 'false' }
-        # A rebuild that is STILL at the ceiling means the ceiling sits below
-        # the context a rebuild makes — at SWARM_CODE_COMPACT_AT=18 the system
-        # prompt alone is over it. Then notes -> rebuild -> still at the ceiling
-        # -> ask would loop for the rest of the run, so the ask stays answered
-        # and the mechanical guard trims instead.
+        # A rebuild that is STILL at the ceiling means something we could not
+        # bound grew it: the git diff --stat a rebuild always carries. Keep the
+        # ask answered so the run does not ask forever; the size guard trims.
         rebuild_still_high = if (rebuilt_here == 'true' && at_compact_ceiling(approx_tokens(backstop), budget_t, opts) == 'true') { 'true' }
                              else { 'false' }
         clear_ask = if (rebuilt_here == 'true' && rebuild_still_high != 'true') { 'true' }
                     else { 'false' }
-        hist_opts = if (did_ask == 'true') { map_put(opts, 'compact_asked', 'true') }
+        hist_opts = if (ceiling_unusable == 'true') { warned_once }
+                    else { if (did_ask == 'true') { map_put(opts, 'compact_asked', 'true') }
                     else { if (clear_ask == 'true') { map_put(opts, 'compact_asked', nil) }
                     else { if (rebuild_still_high == 'true') {
-                        turn_print(opts, "  " ++ UI.dim_text("(the rebuilt context is still over the " ++
-                              to_string(compact_at_percent()) ++ "% ceiling — SWARM_CODE_COMPACT_AT is " ++
-                              "below what a rebuild needs; trimming instead of asking again)"))
+                        turn_print(opts, "  " ++ UI.dim_text("(a rebuild is still over the " ++
+                              to_string(compact_at_percent()) ++ "% ceiling — the git diff a " ++
+                              "rebuild carries is that big; leaving it to the size guard.)"))
                         map_put(opts, 'compact_asked', 'true')
-                    } else { opts }}}
+                    } else { opts }}}}
         hist_send = working_hist
 
         # One LLM call this run — the --json result line reports it. (A
@@ -2669,7 +2707,7 @@ fun run_turn(history, opts, step) {
                     # nothing was queued: the mechanical guard catches it
                     # on the next turn, and the ask flag stays set so the
                     # ceiling does not ask twice.
-                    turn_print(opts, "  " ++ UI.dim_text("(the ask came back without usable notes — trimming)"))
+                    turn_print(opts, "  " ++ UI.dim_text("(the ask came back without usable notes — nothing compacted)"))
                     with_assistant
                 } else {
                 visible = string_trim(content)
