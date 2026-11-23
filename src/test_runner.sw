@@ -321,6 +321,11 @@ fun main() {
         t_compact_failed_summary_keeps_history(),
         # --json reports real usage, summed from the server
         t_usage_totals_sum_per_reply(),
+        # --- the compaction backstop ---
+        t_backstop_ceiling_math(),
+        t_backstop_notes_ask_names_sections(),
+        t_backstop_reads_queued_compact(),
+        t_backstop_notes_from_prose(),
         # --- compact(notes): the model's own compaction ---
         t_compact_notes_sections_required(),
         t_compact_rebuild_order(),
@@ -4258,6 +4263,64 @@ fun t_usage_totals_sum_per_reply() {
     no_tbl = LLM.usage_totals(dead_llm_opts())
     check("usage_totals: no stats table is zero, not nil",
           eqs(map_get(no_tbl, 'prompt_tokens'), 0))
+}
+
+# ------------------------------------------------------------
+# The compaction backstop — SWARM_CODE_COMPACT_AT
+# ------------------------------------------------------------
+
+# The ceiling is a percentage of the budget, clamped so a typo'd env (0, or
+# 500) cannot make every turn compact or none of them.
+fun t_backstop_ceiling_math() {
+    c = Agent.compact_ceiling(200000)
+    low = Agent.compact_at_percent()
+    check("backstop: the ceiling is 85% of the budget by default",
+          bool_and(to_string(low) == "85", to_string(c) == "170000"))
+}
+
+# The ask has to name the sections, because the compact tool rejects a set
+# that misses them and a rejected set wastes the turn it was asked for.
+fun t_backstop_notes_ask_names_sections() {
+    a = Agent.notes_ask()
+    all = bool_and(string_contains(a, "## Goal") == 'true',
+                   bool_and(string_contains(a, "## Done") == 'true',
+                            bool_and(string_contains(a, "## Files") == 'true',
+                                     bool_and(string_contains(a, "## Hypothesis") == 'true',
+                                              bool_and(string_contains(a, "## Errors") == 'true',
+                                                       bool_and(string_contains(a, "## Next") == 'true',
+                                                                string_contains(a, "compact") == 'true'))))))
+    check("backstop: the ask names every required heading and tells it to call compact", all)
+}
+
+# The ceiling can cross while a batch is mid-flight — the model's compact call
+# is in the history but has not been dispatched. Take its notes rather than
+# asking again.
+fun t_backstop_reads_queued_compact() {
+    good = good_notes()
+    esc = json_encode(%{notes: good})
+    calls = [%{id: "c1", name: "bash", arguments: "{\"command\":\"ls\"}"},
+             %{id: "c2", name: "compact", arguments: esc}]
+    h = [LLM.new_message_system("s"), LLM.new_message_user("t"),
+         LLM.new_message_assistant("", calls, nil)]
+    got = Agent.queued_compact_notes(h)
+    none_h = [LLM.new_message_system("s"), LLM.new_message_user("t"),
+              LLM.new_message_assistant("", [], nil)]
+    none = Agent.queued_compact_notes(none_h)
+    check("backstop: notes from a queued compact call are used, and absent calls read empty",
+          bool_and(string_contains(got, "Build the health endpoint") == 'true',
+                   bool_and(string_contains(got, "## Next") == 'true',
+                            to_string(none) == "")))
+}
+
+# Prose only becomes notes when it validates — a status update is not a
+# record of the work, and rebuilding from one loses the work.
+fun t_backstop_notes_from_prose() {
+    ok = Agent.notes_from_text(good_notes())
+    junk = Agent.notes_from_text("I am almost done, one test left.")
+    empty = Agent.notes_from_text("   ")
+    check("backstop: prose becomes notes only when it validates",
+          bool_and(string_contains(ok, "Build the health endpoint") == 'true',
+                   bool_and(to_string(junk) == "", to_string(empty) == "")))
 }
 
 # ------------------------------------------------------------

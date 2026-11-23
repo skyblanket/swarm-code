@@ -56,7 +56,8 @@ export [
     routed_collect, maybe_large_context_hint,
     context_window_tokens, context_budget_tokens, budget_for_window,
     response_tools, extract_tool_calls, usage_totals,
-    status_line, engine_part, waiting_part, engine_max_context
+    status_line, engine_part, waiting_part, engine_max_context,
+    last_completion_tokens, last_latency_ms
 ]
 
 # ============================================================

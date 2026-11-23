@@ -51,7 +51,8 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         args_malformed, sanitize_tool_calls, turn_cut_reason, refuse_tool_calls,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
-        profile_to_override]
+        compact_at_percent, compact_ceiling, notes_ask, queued_compact_notes,
+        notes_from_text, profile_to_override]
 
 # ------------------------------------------------------------
 # Context budget — token-based, sourced from server usage
@@ -70,6 +71,159 @@ fun context_budget_tokens() { LLM.context_budget_tokens() }
 # reads as "compacting on every turn". Mirrors how claude-code's post-compaction
 # summary lands far below the threshold so it won't re-fire for many turns.
 fun compact_target_tokens() { context_budget_tokens() * 70 / 100 }
+
+# ------------------------------------------------------------
+# The compaction backstop — SWARM_CODE_COMPACT_AT (percent, default 85)
+# ------------------------------------------------------------
+# The model is told to compact on its own and the status line tells it when,
+# but a model deep in a turn does not always look at the meter; on srt1 the
+# cards that ran out of context were the ones that had been working longest.
+# So at a hard ceiling the harness asks for notes in one turn, and if the
+# model answered with prose instead of the call, the harness uses that prose
+# and compacts. It never restarts the attempt from scratch.
+#
+# A percentage of the budget rather than a fixed 200k: the budget already
+# scales with the window and the output reserve, so a percentage is right for
+# every model. The plan also named "the engine's KV cache over 90% with
+# requests waiting" as an alternative trigger; strata's /metrics reports
+# live.waiting but no kv_cache_usage_perc (that is a vLLM metric), so waiting
+# stays on the status line as a signal rather than a trigger.
+fun compact_at_percent() {
+    env = getenv("SWARM_CODE_COMPACT_AT")
+    if (env == nil) { 85 }
+    else {
+        n = to_int(env)
+        if (n == nil) { 85 }
+        else { if (n < 1) { 1 } else { if (n > 100) { 100 } else { n } }}
+    }
+}
+
+fun compact_ceiling(budget_t) { (budget_t * compact_at_percent()) / 100 }
+
+# The ask. The headings are spelled out because the notes are what survives,
+# and a set that only names them comes back rejected by the compact tool.
+fun notes_ask() {
+    "Your context has reached the compaction ceiling. Write your notes and " ++
+    "call compact as the ONLY tool call in this turn — everything not in the " ++
+    "notes is gone after it.
+
+" ++
+    "Notes are markdown with these headings, each with real content under it:
+" ++
+    "## Goal — the task, in one or two lines
+" ++
+    "## Done — what is finished, with commit hashes if you made any
+" ++
+    "## Files — each file you changed and why
+" ++
+    "## Hypothesis — what you believe about the problem right now
+" ++
+    "## Errors — the exact errors with file and line numbers, not 'a few issues'
+" ++
+    "## Next — the single next step"
+}
+
+# The harness-side compact: the notes the model wrote, saved and rebuilt
+# exactly as its own compact call would have. Returning nil means nothing was
+# dropped — the compact tool rejected the notes and told us what is missing,
+# so the mechanical guard in run_turn is still the last resort.
+fun harness_compact(history, notes, opts, why) {
+    saved = Tools.exec_raw('compact', %{notes: notes}, opts)
+    if (string_starts_with(to_string(saved), Tools.COMPACT_MARKER()) == 'true') {
+        bump_counter(opts, 'compactions')
+        turn_print(opts, "  " ++ UI.dim_text("(compacted at the ceiling: " ++ why ++ ")"))
+        compact_rebuild(history, saved, opts)
+    } else {
+        turn_print(opts, "  " ++ UI.dim_text("(compact refused at the ceiling: " ++ to_string(saved) ++ ")"))
+        nil
+    }
+}
+
+# The notes taken from the model's own reply, validated the same way the
+# compact tool validates them. "" means nothing worth rebuilding from.
+fun notes_from_text(text) {
+    t = string_trim(to_string(text))
+    if (string_length(t) == 0) { "" }
+    else { if (Tools.notes_ok(t) == 'true') { t } else { "" }}
+}
+
+# The model's last words: its reply to the ask, when it answered with prose
+# instead of calling compact.
+fun last_assistant_content(history) {
+    n = length(history)
+    if (n == 0) { "" }
+    else {
+        i = n - 1
+        found = last_assistant_at(history, i, "")
+        if (found == "") {
+            # The ask itself came back as a tool result, so the reply to it
+            # is still ahead of us — nothing prose to take.
+            ""
+        } else { found }
+    }
+}
+
+fun last_assistant_at(history, i, acc) {
+    if (i < 0) { acc }
+    else {
+        m = nth_at(history, i)
+        if (to_string(map_get(m, 'role')) == "assistant") {
+            c = map_get(m, 'content')
+            if (c == nil) { last_assistant_at(history, i - 1, acc) }
+            else { last_assistant_at(history, i - 1, to_string(c)) }
+        } else { last_assistant_at(history, i - 1, acc) }
+    }
+}
+
+# Take the notes the model already has — its compact call is still queued in
+# this turn (a batch the ceiling crossed mid-way), otherwise the prose it
+# wrote — and rebuild from them.
+fun force_compact(history, opts) {
+    queued = queued_compact_notes(history)
+    if (queued != "") {
+        harness_compact(history, queued, opts, "the harness used the notes it queued")
+    } else {
+        prose = notes_from_text(last_assistant_content(history))
+        if (prose != "") {
+            harness_compact(history, prose, opts, "the harness used the notes you wrote")
+        } else {
+            turn_print(opts, "  " ++ UI.dim_text("(at the ceiling with no notes to rebuild from — trimming)"))
+            nil
+        }
+    }
+}
+
+# Notes a compact call in this turn's history is carrying but has not been
+# dispatched yet — the ceiling can cross while a batch is mid-flight.
+fun queued_compact_notes(history) {
+    n = length(history)
+    queued_compact_at(history, n - 1, "")
+}
+
+fun queued_compact_at(history, i, acc) {
+    if (i < 0) { acc }
+    else {
+        m = nth_at(history, i)
+        tcs = map_get(m, 'tool_calls')
+        found = if (tcs == nil) { "" } else { first_compact_args(tcs, "") }
+        if (found == "") { queued_compact_at(history, i - 1, acc) }
+        else { found }
+    }
+}
+
+fun first_compact_args(tcs, acc) {
+    if (length(tcs) == 0) { acc }
+    else {
+        tc = hd(tcs)
+        if (to_string(map_get(tc, 'name')) == "compact") {
+            a = to_string(map_get(tc, 'arguments'))
+            d = json_decode(a)
+            notes = if (d == nil) { "" } else { to_string(map_get(d, 'notes')) }
+            if (notes == "nil" || notes == "") { first_compact_args(tl(tcs), acc) }
+            else { first_compact_args(tl(tcs), notes) }
+        } else { first_compact_args(tl(tcs), acc) }
+    }
+}
 
 fun context_budget_chars_fallback() {
     context_budget_tokens() * 4
@@ -2288,7 +2442,37 @@ fun run_turn(history, opts, step) {
         effective = if (last_pt != nil) { if (last_pt > est) { last_pt } else { est } }
                     else { est }
         over_budget = if (effective > budget_t) { 'true' } else { 'false' }
-        working_hist = if (over_budget == 'true') {
+
+        # The backstop, checked before the mechanical guard: at the ceiling
+        # ask for notes once, and force the compact from the model's last
+        # words if the next turn is still at the ceiling — that turn is its
+        # answer to the ask, prose instead of the call. A subagent never
+        # gets it: a subagent can't call compact (its opts carry the parent's
+        # journal path), so forcing one there would rewrite the parent's
+        # journal, and the mechanical guard below is its compaction.
+        #
+        # A compact that just happened lands at ~70% of budget, safely under
+        # the ceiling, so it cannot immediately re-fire.
+        ceiling = compact_ceiling(budget_t)
+        at_ceiling = if (effective >= ceiling && map_get(opts, 'is_subagent') != 'true') { 'true' } else { 'false' }
+        asked = map_get(opts, 'compact_asked')
+        backstop = if (at_ceiling != 'true') { nil }
+                   else { if (asked == 'true') {
+                # Already asked and still at the ceiling — the model answered
+                # with prose instead of the call, or the ask landed mid-batch.
+                # Rebuild from what it wrote rather than ask a second time.
+                force_compact(history, opts)
+                } else {
+                    turn_print(opts, "  " ++ UI.dim_text("(context at " ++ to_string(effective) ++
+                          " tokens, the " ++ to_string(compact_at_percent()) ++
+                          "% ceiling — asking for notes)"))
+                    asked_hist = list_append(history, LLM.new_message_user(notes_ask()))
+                    journal_sync(opts, asked_hist)
+                    asked_hist
+                }}
+        did_ask = if (at_ceiling == 'true' && asked != 'true') { 'true' } else { 'false' }
+        # backstop nil = nothing to do, so the mechanical guard runs unchanged.
+        working_hist = if (backstop != nil) { backstop } else { if (over_budget == 'true') {
             turn_print(opts, "  " ++ UI.dim_text("(context at ~" ++ to_string(effective) ++ " / " ++
                   to_string(budget_t) ++ " tokens, compacting)"))
             bump_counter(opts, 'compactions')
@@ -2304,19 +2488,24 @@ fun run_turn(history, opts, step) {
                 turn_print(opts, "  " ++ UI.dim_text("(mechanical trim insufficient — summarizing)"))
                 compact_history(trimmed, opts)
             } else { trimmed }
-        } else { history }
+        } else { history }}
 
+        # The flag rides on opts, which every recursion below passes on. Only
+        # the ask sets it: a force rebuilds and so clears the ceiling on its
+        # own, and if it cannot rebuild the mechanical guard catches it.
+        hist_opts = if (did_ask == 'true') { map_put(opts, 'compact_asked', 'true') }
+                    else { opts}
         hist_send = working_hist
 
         # One LLM call this run — the --json result line reports it. (A
         # subagent's opts carry no counters, so this is a no-op there.)
-        bump_counter(opts, 'turns')
+        bump_counter(hist_opts, 'turns')
         # The same line the model is handed (LLM.status_line), so a stall or a
         # full context is visible to whoever is watching, not only to the agent.
         # Headless stdout is the captured result — keep it clean; --json carries
         # these numbers.
-        if (map_get(opts, 'headless') != 'true' && map_get(opts, 'wake_turn') != 'true') {
-            turn_print(opts, "  " ++ UI.dim_text(LLM.status_line(hist_send, opts)))
+        if (map_get(hist_opts, 'headless') != 'true' && map_get(hist_opts, 'wake_turn') != 'true') {
+            turn_print(hist_opts, "  " ++ UI.dim_text(LLM.status_line(hist_send, hist_opts)))
         }
         result = LLM.chat(hist_send, opts)
         debug_env = getenv("SWARM_CODE_DEBUG")
@@ -2354,7 +2543,7 @@ fun run_turn(history, opts, step) {
                 turn_print(opts, "  " ++ UI.dim_text("(the server says the context is too long — trimmed to ~" ++
                       to_string(approx_tokens(shrunk)) ++ " tokens, retrying once)"))
                 journal_sync(opts, shrunk)
-                run_turn(shrunk, map_put(opts, 'ctx_retry', 'true'), step + 1)
+                run_turn(shrunk, map_put(hist_opts, 'ctx_retry', 'true'), step + 1)
             } else {
                 if (fatal == 'fatal') { mark_poison(opts) }
                 journal_sync(opts, recovered)
@@ -2404,20 +2593,36 @@ fun run_turn(history, opts, step) {
             # loop unbounded. The nudge follows the tool results, so the native
             # sequence stays valid.
             if (length(tool_calls) > 0 && cut != 'complete') {
-                refused = refuse_tool_calls(tool_calls, with_assistant, cut, opts)
+                refused = refuse_tool_calls(tool_calls, with_assistant, cut, hist_opts)
                 if (cut == 'interrupted') {
                     journal_sync(opts, refused)
                     turn_print(opts, "  " ++ UI.dim_text("⎿ interrupted · tell the agent what to do instead"))
                     turn_print(opts, "")
                     refused
                 } else {
-                    handle_truncation(refused, tool_calls, opts, step)
+                    handle_truncation(refused, tool_calls, hist_opts, step)
                 }
             } else { if (cut == 'truncated') {
-                handle_truncation(with_assistant, tool_calls, opts, step)
+                handle_truncation(with_assistant, tool_calls, hist_opts, step)
             } else {
 
             if (length(tool_calls) == 0) {
+                # The model answered the backstop's ask with prose notes and
+                # no call. Without this the run would END with the notes as
+                # its answer — compact from them and carry on.
+                asked_before = map_get(hist_opts, 'compact_asked')
+                asked_rebuilt = if (asked_before == 'true') { force_compact(with_assistant, hist_opts) }
+                                else { nil }
+                if (asked_rebuilt != nil) {
+                    run_turn(asked_rebuilt, map_put(hist_opts, 'compact_asked', nil), step + 1)
+                } else { if (asked_before == 'true') {
+                    # The ask came back, but its notes did not validate and
+                    # nothing was queued: the mechanical guard catches it
+                    # on the next turn, and the ask flag stays set so the
+                    # ceiling does not ask twice.
+                    turn_print(opts, "  " ++ UI.dim_text("(the ask came back without usable notes — trimming)"))
+                    with_assistant
+                } else {
                 visible = string_trim(content)
                 if (string_length(visible) == 0) {
                     last_pt2 = LLM.last_prompt_tokens(opts)
@@ -2441,9 +2646,9 @@ fun run_turn(history, opts, step) {
                         } else {
                             # Truly empty (no content, no tools, no reasoning):
                             # Kimi quirk after a chain of file reads. Nudge once
-                            # in-band. Guarded by 'empty_retry' flag so we never
-                            # loop more than a single nudge per turn.
-                            already_retried = map_get(opts, 'empty_retry')
+                            # in-band. Guarded by the 'empty_retry' flag so we
+                            # never loop more than a single nudge per turn.
+                            already_retried = map_get(hist_opts, 'empty_retry')
                             if (already_retried == 'true') {
                                 turn_print(opts, "  " ++ UI.dim_text("(still empty after nudge — try rephrasing)"))
                                 turn_print(opts, "")
@@ -2454,8 +2659,7 @@ fun run_turn(history, opts, step) {
                                         "read so far, please respond — either a short summary, " ++
                                         "a question, or your next tool call. Don't stay silent."
                                 with_nudge = list_append(with_assistant, LLM.new_message_user(nudge))
-                                retry_opts = map_put(opts, 'empty_retry', 'true')
-                                run_turn(with_nudge, retry_opts, step + 1)
+                                run_turn(with_nudge, map_put(hist_opts, 'empty_retry', 'true'), step + 1)
                             }
                         }
                     }
@@ -2463,15 +2667,16 @@ fun run_turn(history, opts, step) {
                     turn_print(opts, "")
                     with_assistant
                 }
+                }}
             } else {
-                meter_opts = opts_with_history(opts, with_assistant)
+                meter_opts = opts_with_history(hist_opts, with_assistant)
                 post_exec = execute_all(tool_calls, with_assistant, meter_opts)
                 if (turn_interrupted(post_exec, length(tool_calls)) == 'true') {
                     turn_print(opts, "  " ++ UI.dim_text("⎿ interrupted · tell the agent what to do instead"))
                     turn_print(opts, "")
                     post_exec
                 } else {
-                    run_turn(with_repeat_notice(post_exec, opts), meter_opts, step + 1)
+                    run_turn(with_repeat_notice(post_exec, hist_opts), meter_opts, step + 1)
                 }
             }
             }}
