@@ -1511,18 +1511,23 @@ fun t_status_line_degrades_without_metrics() {
           bool_and(ctx_only, string_length(off) > 0))
 }
 
-# The engine's own window beats SWARM_CODE_MAX_TOKENS: the point of the line
-# is to be honest about room left, and /metrics knows the real one.
+# The meter tracks the compaction budget, and the engine's window is named
+# separately — the gap between them is room the agent is choosing not to use,
+# and showing only the window would read "4% used" while the harness forces a
+# compact.
 fun t_status_line_engine_window() {
     eng = %{engine: %{max_context: 262144}, hardware: %{tok_s: 110.67}, live: %{waiting: 2}}
     speed = LLM.engine_part(eng, %{})
     wait = LLM.waiting_part(eng)
     maxc = LLM.engine_max_context(eng)
+    win = LLM.window_part(eng, 193000)
+    same = LLM.window_part(eng, 262144)
     ok = bool_and(string_contains(to_string(speed), "engine 110 tok/s") == 'true',
-                  bool_and(to_string(wait) == "waiting 2",
-                           bool_and(to_string(maxc) == "262144",
-                                    to_string(LLM.engine_max_context(%{})) == "nil")))
-    check("status line: engine tok/s rounds, waiting shows, and max_context comes from /metrics", ok)
+                  bool_and(string_contains(to_string(win), "window 262k") == 'true',
+                           bool_and(to_string(same) == "nil",
+                                    bool_and(to_string(wait) == "waiting 2",
+                                             to_string(maxc) == "262144"))))
+    check("status line: tok/s rounds, the window is named only when it differs from the budget", ok)
 }
 
 # A drop in speed is the signal the plan cares about — a stall looks like a

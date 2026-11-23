@@ -627,8 +627,12 @@ fun build_status_string(messages, opts) { status_line(messages, opts) }
 # computed locally and always shows.
 fun status_line(messages, opts) {
     eng = engine_metrics(opts)
-    max_ctx = engine_max_context(eng)
-    tok_budget = if (max_ctx != nil) { max_ctx } else { context_budget_tokens() }
+    # The denominator is the compaction BUDGET, not the engine's window —
+    # it is the number the backstop and the auto-compactor actually fire on,
+    # so the meter and the trigger stay in step. The window is still named,
+    # because "85% of the budget with 150k left in the window" is the whole
+    # reason a model should compact early rather than wait for the ceiling.
+    tok_budget = context_budget_tokens()
     last_pt = last_prompt_tokens(opts)
     tok_used = if (last_pt != nil) { last_pt } else { rough_token_estimate(messages, 0) }
     tok_used_pct = (tok_used * 100) / tok_budget
@@ -636,6 +640,7 @@ fun status_line(messages, opts) {
     pct = if (tok_pos > 100) { 100 } else { tok_pos }
     parts = ["ctx " ++ to_string(pct) ++ "% · " ++
              fmt_k(tok_used) ++ "/" ++ fmt_k(tok_budget)]
+    parts = append_if(parts, window_part(eng, tok_budget))
     parts = append_if(parts, engine_part(eng, opts))
     parts = append_if(parts, own_speed_part(opts))
     parts = append_if(parts, waiting_part(eng))
@@ -674,6 +679,14 @@ fun own_speed_part(opts) {
     lat = last_latency_ms(opts)
     if (ct == nil || lat == nil || lat <= 0) { nil }
     else { "you " ++ to_string((ct * 1000) / lat) ++ " tok/s" }
+}
+
+# "window 262k" — the engine's real context window, when it is known and
+# differs from the budget. The gap is room the agent is choosing not to use
+# for safety; naming it keeps the budget from looking like a hard wall.
+fun window_part(eng, budget) {
+    m = engine_max_context(eng)
+    if (m == nil || m == budget) { nil } else { "window " ++ fmt_k(m) }
 }
 
 # "waiting 2" — requests queued behind this one. Worth naming: it tells the
