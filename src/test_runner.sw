@@ -1520,16 +1520,17 @@ fun t_status_line_degrades_without_metrics() {
 fun t_status_line_engine_window() {
     eng = %{engine: %{max_context: 262144}, hardware: %{tok_s: 110.67}, live: %{waiting: 2}}
     speed = LLM.engine_part(eng, %{})
+    idle = LLM.engine_part(%{hardware: %{tok_s: 0}}, %{})
     wait = LLM.waiting_part(eng)
     maxc = LLM.engine_max_context(eng)
     win = LLM.window_part(eng, 193000)
     same = LLM.window_part(eng, 262144)
-    ok = bool_and(string_contains(to_string(speed), "engine 110 tok/s") == 'true',
-                  bool_and(string_contains(to_string(win), "window 262k") == 'true',
-                           bool_and(to_string(same) == "nil",
-                                    bool_and(to_string(wait) == "waiting 2",
-                                             to_string(maxc) == "262144"))))
-    check("status line: tok/s rounds, the window is named only when it differs from the budget", ok)
+    ok = bool_and3(string_contains(to_string(speed), "engine 110 tok/s") == 'true',
+                   bool_and(to_string(idle) == "engine idle",
+                            bool_and(string_contains(to_string(win), "window 262k") == 'true',
+                                     to_string(same) == "nil")),
+                   bool_and(to_string(wait) == "waiting 2", to_string(maxc) == "262144"))
+    check("status line: tok/s rounds, an idle engine says so, the window is named only when it differs", ok)
 }
 
 # A drop in speed is the signal the plan cares about — a stall looks like a

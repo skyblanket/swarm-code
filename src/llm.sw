@@ -666,9 +666,13 @@ fun engine_part(eng, opts) {
     if (cur == nil) { nil }
     else {
         prev = engine_prev_tok_s(opts)
-        was = if (prev == nil) { "" }
-              else { if (prev > cur) { " (was " ++ to_string(prev) ++ ")" } else { "" }}
-        "engine " ++ to_string(cur) ++ " tok/s" ++ was
+        # The status line is built BEFORE the request goes out, so an engine
+        # that finished the last card and is now idle reports 0 — a true
+        # number that reads as a stall. Name the state instead.
+        what = if (cur == 0) { "idle" } else { to_string(cur) ++ " tok/s" }
+        was = if (prev == nil || prev <= cur) { "" }
+              else { " (was " ++ to_string(prev) ++ ")" }
+        "engine " ++ what ++ was
     }
 }
 
