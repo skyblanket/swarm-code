@@ -182,31 +182,27 @@ fun notes_from_text(text) {
     else { if (Tools.notes_ok(t) == 'true') { t } else { "" }}
 }
 
-# The model's last words: its reply to the ask, when it answered with prose
-# instead of calling compact.
+# The model's last words: the most recent assistant reply that said anything,
+# for when it answered the ask with prose instead of calling compact.
+#
+# This walked the WHOLE history and kept overwriting its accumulator, so it
+# returned the content of the OLDEST assistant message: the first turn, a pure
+# tool call whose content is "", so force_compact saw no prose and never
+# compacted — the run's own notes sat in the last message and were thrown away.
+# It has to stop at the first non-empty one scanning back from the end.
 fun last_assistant_content(history) {
-    n = length(history)
-    if (n == 0) { "" }
-    else {
-        i = n - 1
-        found = last_assistant_at(history, i, "")
-        if (found == "") {
-            # The ask itself came back as a tool result, so the reply to it
-            # is still ahead of us — nothing prose to take.
-            ""
-        } else { found }
-    }
+    last_assistant_from(history, length(history) - 1)
 }
 
-fun last_assistant_at(history, i, acc) {
-    if (i < 0) { acc }
+fun last_assistant_from(history, i) {
+    if (i < 0) { "" }
     else {
         m = nth_at(history, i)
         if (to_string(map_get(m, 'role')) == "assistant") {
             c = map_get(m, 'content')
-            if (c == nil) { last_assistant_at(history, i - 1, acc) }
-            else { last_assistant_at(history, i - 1, to_string(c)) }
-        } else { last_assistant_at(history, i - 1, acc) }
+            t = if (c == nil) { "" } else { string_trim(to_string(c)) }
+            if (string_length(t) > 0) { t } else { last_assistant_from(history, i - 1) }
+        } else { last_assistant_from(history, i - 1) }
     }
 }
 
