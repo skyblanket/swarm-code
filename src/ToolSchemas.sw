@@ -23,7 +23,7 @@ export [all_schemas, all_schemas_json]
 
 fun all_schemas() {
     [bash_s(), read_s(), write_s(), edit_s(), multi_edit_s(),
-     glob_s(), grep_s(), todo_write_s(), web_search_s(), web_fetch_s(),
+     glob_s(), grep_s(), todo_write_s(), compact_s(), web_search_s(), web_fetch_s(),
      remember_s(), recall_s(), memory_list_s(), forget_s(),
      learn_skill_s(), recall_skill_s(), skill_list_s(), forget_skill_s(),
      session_search_s(), read_image_s(),
@@ -73,6 +73,23 @@ fun b(desc) { %{type: "boolean", description: desc} }
 fun arr(items, desc) { %{type: "array", items: items, description: desc} }
 
 # ---------- schemas ----------
+
+fun compact_s() {
+    tool("compact",
+        "Save your notes and start a fresh context from them. Everything in " ++
+        "your history is dropped; the new context is the system prompt, the " ++
+        "original task, your notes, the last turn word for word, and git diff " ++
+        "--stat. The notes are the ONLY record of your work, so name the exact " ++
+        "errors and the next step. Call it when the status line says the " ++
+        "context is at 85% or more, when your speed or the engine's has " ++
+        "dropped, or right after a commit. Send it as the only tool call in " ++
+        "the turn. Notes need these markdown headings, each with content " ++
+        "under it: ## Goal, ## Done, ## Files, ## Hypothesis, ## Errors, " ++
+        "## Next.",
+        obj(%{notes: s("Markdown notes with headings Goal, Done, Files, " ++
+                       "Hypothesis, Errors, Next — each with content")},
+            ["notes"]))
+}
 
 fun bash_s() {
     tool("bash",

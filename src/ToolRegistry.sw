@@ -43,6 +43,7 @@ fun all_tools() {
 
         # planning + web
         %{name: "todo_write",           atom: 'todo_write'},
+        %{name: "compact",              atom: 'compact'},
         %{name: "web_fetch",            atom: 'web_fetch'},
         %{name: "web_search",           atom: 'web_search'},
         %{name: "task",                 atom: 'task'},
@@ -177,9 +178,12 @@ fun mcp_server_tools() {
     ["bash", "read", "write", "edit", "glob", "grep", "web_fetch"]
 }
 
+# `compact` rebuilds the conversation it is running in and journals the
+# result — a subagent's opts carry the PARENT's journal_path, so a subagent
+# compacting would overwrite the parent's journal with its own tiny history.
 fun subagent_blocked_tools() {
     ["task", "remember", "forget", "learn_skill", "forget_skill",
-     "bg_server", "browser_launch", "git_commit", "todo_write"]
+     "bg_server", "browser_launch", "git_commit", "todo_write", "compact"]
 }
 
 # Typed subagents (task tool subagent_type). The task schema promises

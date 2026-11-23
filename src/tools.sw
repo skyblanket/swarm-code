@@ -32,7 +32,7 @@ import TestRunner
 import PathGuard
 import CommandGuard
 
-export [exec_raw, max_output_bytes]
+export [exec_raw, max_output_bytes, notes_ok, notes_error, notes_missing_sections]
 
 # Per-tool output caps. A single 6 KB global cap starved test/build/grep
 # output (the failing assertion or the matching line got chopped, hiding the
@@ -61,6 +61,251 @@ fun exec_raw(name, args, opts) {
             handler(args, opts)
         }
     }
+}
+
+# ============================================================
+# compact(notes) — the model's own compaction
+# ============================================================
+# The model writes its notes and the harness rebuilds the context from them
+# instead of spending a summarizer call on a second pass. The notes ARE the
+# record, so they are validated before anything is dropped: notes missing a
+# heading come back naming the missing headings, and the history is left
+# untouched — a half-written set of notes must never cost the run its context.
+#
+# The rebuild itself lives in agent.sw (compact_rebuild): a tool handler runs
+# in a short-lived worker process with no view of the conversation, so this
+# handler only validates, saves, and hands the notes back to run_turn.
+#
+# Marker the rebuild looks for — anything else is an ordinary tool result.
+fun COMPACT_MARKER() { "SWARM_CODE_COMPACT\n" }
+
+# Every set of notes must carry these (plan decision 3: goal, done, files
+# and why, current hypothesis, exact errors with line numbers, next step).
+fun notes_sections() {
+    ["Goal", "Done", "Files", "Hypothesis", "Errors", "Next"]
+}
+
+# Names of the required headings absent from `notes` — [] when complete.
+fun notes_missing_sections(notes) {
+    missing_loop(notes_sections(), notes, [])
+}
+
+fun missing_loop(sections, notes, acc) {
+    if (length(sections) == 0) { acc }
+    else {
+        s = hd(sections)
+        rest = tl(sections)
+        if (has_heading(notes, s) == 'true') { missing_loop(rest, notes, acc) }
+        else { missing_loop(rest, notes, list_append(acc, s)) }
+    }
+}
+
+# The heading text of one line, or nil. Strips '#', spaces and trailing '#',
+# so "# Goal" and "## Goal" both count; "## Goal — done" does not, because
+# its text is not just the name (a heading is a heading, not a sentence).
+fun heading_of(line) {
+    if (string_starts_with(line, "#") == 'true') {
+        t = string_trim(string_replace(string_replace(line, "#", ""), " ", ""))
+        if (string_length(t) == 0) { nil } else { t }
+    } else { nil }
+}
+
+fun notes_headings(lines, acc) {
+    if (length(lines) == 0) { acc }
+    else {
+        line = heading_of(to_string(hd(lines)))
+        rest = tl(lines)
+        if (line == nil) { notes_headings(rest, acc) }
+        else { notes_headings(rest, list_append(acc, line)) }
+    }
+}
+
+fun has_heading(notes, section) {
+    hs = notes_headings(string_split(to_string(notes), "\n"), [])
+    in_list_s(hs, section)
+}
+
+# A heading with nothing under it — the next non-blank thing is another
+# heading or the end of the notes.
+fun heading_empty(notes, section) {
+    heading_empty_from(string_split(to_string(notes), "\n"), section, 0)
+}
+
+fun heading_empty_from(lines, section, i) {
+    if (i >= length(lines)) { 'false' }
+    else {
+        line = to_string(nth_at(lines, i))
+        if (heading_of(line) == section) { next_is_content(lines, i + 1) }
+        else { heading_empty_from(lines, section, i + 1) }
+    }
+}
+
+fun next_is_content(lines, i) {
+    if (i >= length(lines)) { 'true' }
+    else {
+        line = to_string(nth_at(lines, i))
+        if (string_length(string_trim(line)) == 0) { next_is_content(lines, i + 1) }
+        else { if (heading_of(line) == nil) { 'false' } else { 'true' } }
+    }
+}
+
+fun in_list_s(lst, item) {
+    if (length(lst) == 0) { 'false' }
+    else { if (hd(lst) == item) { 'true' } else { in_list_s(tl(lst), item) }}
+}
+
+# tools.sw had no nth_at; the heading scan needs index access into the split
+# notes without walking the list twice.
+fun nth_at(lst, i) {
+    if (i == 0) { hd(lst) } else { nth_at(tl(lst), i - 1) }
+}
+
+# 'true' when every required heading is present AND has content under it.
+fun notes_ok(notes) {
+    if (string_length(string_trim(to_string(notes))) == 0) { 'false' }
+    else {
+        missing = notes_missing_sections(notes)
+        if (length(missing) > 0) { 'false' }
+        else { all_filled(notes_sections(), notes, 'true') }
+    }
+}
+
+fun all_filled(sections, notes, ok) {
+    if (length(sections) == 0) { ok }
+    else {
+        s = hd(sections)
+        if (heading_empty(notes, s) == 'true') { 'false' }
+        else { all_filled(tl(sections), notes, ok) }
+    }
+}
+
+fun empty_sections(sections, notes, acc) {
+    if (length(sections) == 0) { acc }
+    else {
+        s = hd(sections)
+        rest = tl(sections)
+        if (has_heading(notes, s) == 'true' && heading_empty(notes, s) == 'true') {
+            empty_sections(rest, notes, list_append(acc, s))
+        } else { empty_sections(rest, notes, acc) }
+    }
+}
+
+# "" when the notes are complete; otherwise an error naming what is wrong,
+# so the model can fix them instead of guessing.
+fun notes_error(notes) {
+    if (string_length(string_trim(to_string(notes))) == 0) {
+        "error: compact needs notes. Write them — markdown with a heading for " ++
+        "each of Goal, Done, Files, Hypothesis, Errors, Next — and call " ++
+        "compact again. Nothing was compacted."
+    }
+    else {
+        missing = notes_missing_sections(notes)
+        empties = empty_sections(notes_sections(), notes, [])
+        if (length(missing) == 0 && length(empties) == 0) { "" }
+        else {
+            parts = []
+            if (length(missing) > 0) {
+                parts = list_append(parts,
+                    "missing headings: " ++ join_secs(missing, ""))
+            }
+            if (length(empties) > 0) {
+                parts = list_append(parts,
+                    "headings with nothing under them: " ++ join_secs(empties, ""))
+            }
+            "error: your notes are incomplete (" ++ join_secs(parts, "; ") ++
+            "). Required headings, each with content under it: Goal, Done, " ++
+            "Files, Hypothesis, Errors, Next. Nothing was compacted — the " ++
+            "history is unchanged, so fix the notes and call compact again."
+        }
+    }
+}
+
+fun join_secs(lst, acc) {
+    if (length(lst) == 0) { acc }
+    else {
+        e = hd(lst)
+        rest = tl(lst)
+        if (string_length(acc) == 0) { join_secs(rest, e) }
+        else { join_secs(rest, acc ++ ", " ++ e) }
+    }
+}
+
+fun do_compact(args, opts) {
+    notes_v = map_get(args, 'notes')
+    notes = if (notes_v == nil) { "" } else { to_string(notes_v) }
+    err = notes_error(notes)
+    if (string_length(err) > 0) { err }
+    else {
+        saved = save_notes(notes, opts)
+        if (saved == nil) {
+            "error: compact could not save the notes to the session folder — " ++
+            "nothing was compacted."
+        } else {
+            # The rebuild happens on the main process, where the history
+            # lives; run_turn reads this back.
+            COMPACT_MARKER() ++ saved ++ "\n" ++ notes
+        }
+    }
+}
+
+# Append the notes to <session>/notes.md, newest last, each block headed by
+# its timestamp — the whole compaction history of the card stays readable.
+# Returns the notes-file path, or nil when it could not be written.
+fun save_notes(notes, opts) {
+    dir = notes_dir(opts)
+    if (dir == nil) { nil }
+    else {
+        file_mkdir(dir)
+        path = dir ++ "/notes.md"
+        prior = if (file_exists(path) == 'true') { file_read(path) } else { nil }
+        prior_txt = if (prior == nil) { "" } else { to_string(prior) }
+        sep = if (string_length(prior_txt) == 0) { "" } else { "\n\n" }
+        block = "# Compaction notes — " ++ to_string(timestamp()) ++ " ms" ++
+                " · turn " ++ turn_of(opts) ++ "\n\n" ++
+                string_trim(notes) ++ "\n"
+        ok = file_write(path, prior_txt ++ sep ++ block)
+        if (ok == nil) { nil } else { path }
+    }
+}
+
+# Where notes.md lives: opts['notes_dir'], then SWARM_CODE_NOTES_DIR (a swarm
+# run points it at <run>/cards/<id>/), then the session folder — the same
+# precedence session_dir() uses for journals. opts first so a caller (a test,
+# a card runner) can point it at its own folder without touching the env.
+fun notes_dir(opts) {
+    o = map_get(opts, 'notes_dir')
+    if (o != nil && string_length(string_trim(to_string(o))) > 0) {
+        string_trim(to_string(o))
+    } else {
+        env = getenv("SWARM_CODE_NOTES_DIR")
+        if (env != nil && string_length(string_trim(to_string(env))) > 0) {
+            string_trim(to_string(env))
+        } else {
+            senv = getenv("SWARM_CODE_SESSION_DIR")
+            if (senv == nil || string_trim(to_string(senv)) == "") {
+                home = getenv("HOME")
+                if (home == nil) { nil } else { to_string(home) ++ "/.swarm-code/sessions" }
+            } else { string_trim(to_string(senv)) }
+        }
+    }
+}
+
+fun turn_of(opts) {
+    counters = map_get(opts, 'run_counters')
+    if (counters == nil) { "?" }
+    else {
+        v = ets_get(counters, 'turns')
+        if (v == nil) { "?" } else { to_string(v) }
+    }
+}
+
+# git diff --stat for the worktree — part of the rebuilt context, so the
+# model sees what it changed without rereading anything.
+fun git_diff_stat() {
+    r = run_sh(git_noninteractive_env() ++ "git diff --stat 2>&1 | head -n 60",
+               git_timeout_s() * 1000)
+    out = elem(r, 1)
+    if (string_length(string_trim(out)) == 0) { "(no diff)" } else { out }
 }
 
 fun find_handler(entries, name) {
@@ -92,6 +337,7 @@ fun all_tools() {
         %{atom: 'glob',               handler: fun(args, opts) { do_glob(args) }},
         %{atom: 'grep',               handler: fun(args, opts) { do_grep(args) }},
         %{atom: 'todo_write',         handler: fun(args, opts) { do_todo_write(args, opts) }},
+        %{atom: 'compact',            handler: fun(args, opts) { do_compact(args, opts) }},
         %{atom: 'web_fetch',          handler: fun(args, opts) { do_web_fetch(args, opts) }},
         %{atom: 'web_search',         handler: fun(args, opts) { do_web_search(args) }},
         %{atom: 'remember',           handler: fun(args, opts) { do_remember(args, opts) }},

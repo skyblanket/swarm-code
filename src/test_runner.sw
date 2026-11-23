@@ -318,6 +318,12 @@ fun main() {
         t_compact_failed_summary_keeps_history(),
         # --json reports real usage, summed from the server
         t_usage_totals_sum_per_reply(),
+        # --- compact(notes): the model's own compaction ---
+        t_compact_notes_sections_required(),
+        t_compact_rebuild_order(),
+        t_compact_notes_file_keeps_history(),
+        t_compact_journal_round_trip(),
+        t_compact_registered(),
         # --- a fatal 4xx keeps completed work; context overflow retries ---
         t_context_overflow_detection(),
         t_mech_trim_protects_live_user(),
@@ -4201,6 +4207,144 @@ fun t_usage_totals_sum_per_reply() {
     no_tbl = LLM.usage_totals(dead_llm_opts())
     check("usage_totals: no stats table is zero, not nil",
           eqs(map_get(no_tbl, 'prompt_tokens'), 0))
+}
+
+# ------------------------------------------------------------
+# compact(notes) — the model's own compaction
+# ------------------------------------------------------------
+
+# All six required headings, with content under each.
+fun good_notes() {
+    "## Goal\nBuild the health endpoint.\n\n" ++
+    "## Done\nWrote the handler and its tests.\n\n" ++
+    "## Files\nsrc/health.sw — new handler.\n\n" ++
+    "## Hypothesis\nThe router needs a /healthz alias.\n\n" ++
+    "## Errors\nnone so far.\n\n" ++
+    "## Next\nAdd the alias and re-run the tests."
+}
+
+fun count_of(s, needle) {
+    if (string_length(s) == 0) { 0 }
+    else {
+        i = string_index_of(s, needle)
+        if (i < 0) { 0 }
+        else {
+            step = string_length(needle)
+            1 + count_of(string_sub(s, i + step, string_length(s) - (i + step)), needle)
+        }
+    }
+}
+
+# Complete notes pass; blank and partial ones fail, naming what is wrong —
+# a model that half-wrote its notes must be told which headings to add.
+fun t_compact_notes_sections_required() {
+    full = Tools.notes_ok(good_notes())
+    blank = Tools.notes_ok("")
+    one_head = Tools.notes_ok("## Goal\nx\n\n## Done\ny\n\n## Files\nz\n\n## Hypothesis\nw\n\n## Errors\nv\n\n## Next\nu\n")
+    err = Tools.notes_error("## Goal\nDo the thing.\n\n## Done\n")
+    ok = bool_and(bool_and(full == 'true', blank == 'false'),
+                  bool_and(one_head == 'true',
+                           bool_and(string_contains(err, "missing headings"),
+                                    bool_and(string_contains(err, "Hypothesis"),
+                                             bool_and(string_contains(err, "Files"),
+                                                      string_contains(err, "nothing under them"))))))
+    check("compact notes: complete notes pass; blank/partial fail naming the missing headings", ok)
+}
+
+# The rebuilt context is exactly: system, the task, the last turn verbatim,
+# then the notes and git diff --stat. Nothing else — a rebuilt context that
+# quietly keeps the old turns pays the same prefill it was meant to drop.
+fun t_compact_rebuild_order() {
+    h = [LLM.new_message_system("SYS"),
+         LLM.new_message_user("TASK: card twelve"),
+         LLM.new_message_assistant("old chatter", [], nil),
+         LLM.new_message_assistant("LAST TURN WORDS", [], nil)]
+    res = "SWARM_CODE_COMPACT\n/notes.md\n" ++ good_notes()
+    out = Agent.compact_rebuild(h, res, %{system_prompt: "SYS"})
+    shapes = bool_and(eqs(length(out), 4),
+                      bool_and(eqs(to_string(map_get(hd(out), 'role')), "system"),
+                               eqs(to_string(map_get(nth_at(out, 1), 'content')), "TASK: card twelve")))
+    tail_verbatim = eqs(to_string(map_get(nth_at(out, 2), 'content')), "LAST TURN WORDS")
+    ctx_ok = bool_and(eqs(to_string(map_get(nth_at(out, 3), 'role')), "user"),
+                      bool_and(string_contains(to_string(map_get(nth_at(out, 3), 'content')), "Build the health endpoint"),
+                               string_contains(to_string(map_get(nth_at(out, 3), 'content')), "git diff --stat")))
+    old_gone = if (string_contains(to_string(map_get(nth_at(out, 2), 'content')), "old chatter") == 'true') { 'false' } else { 'true' }
+    check("compact rebuild: system + task + last turn + notes/diff, old turns dropped",
+          bool_and3(bool_and(shapes, tail_verbatim), bool_and(ctx_ok, old_gone),
+                    Agent.is_compact_result(res) == 'true'))
+}
+
+# notes.md keeps every compaction, newest last — the card folder is the
+# record of the whole attempt, not just the last one.
+fun t_compact_notes_file_keeps_history() {
+    d = "/tmp/swc_notes_" ++ to_string(random_int(1, 1000000000))
+    o = %{notes_dir: d}
+    r1 = Tools.exec_raw('compact', %{notes: good_notes()}, o)
+    r2 = Tools.exec_raw('compact', %{notes: good_notes()}, o)
+    got = file_read(d ++ "/notes.md")
+    txt = if (got == nil) { "" } else { to_string(got) }
+    ok = bool_and(bool_and(string_starts_with(r1, "SWARM_CODE_COMPACT") == 'true',
+                           string_starts_with(r2, "SWARM_CODE_COMPACT") == 'true'),
+                   bool_and(string_contains(txt, "Build the health endpoint"),
+                            eqs(count_of(txt, "Compaction notes"), 2)))
+    check("compact notes: notes.md is appended, every compaction kept", ok)
+}
+
+# The rebuilt history must survive a crash — a compacted head replays
+# through the journal exactly as it was. The tail here is a real compact
+# turn: the assistant that called compact, and the tool result answering it.
+fun t_compact_journal_round_trip() {
+    calls = [%{id: "c1", name: "compact", arguments: "{\"notes\":\"x\"}"}]
+    h = [LLM.new_message_system("SYS"),
+         LLM.new_message_user("TASK"),
+         LLM.new_message_assistant("final words", [], nil),
+         LLM.new_message_assistant("", calls, nil)]
+    res = "SWARM_CODE_COMPACT\n/notes.md\n" ++ good_notes()
+    rebuilt = Agent.compact_rebuild(h, res, %{system_prompt: "SYS"}) ++
+              [LLM.new_message_tool("c1", "ok — context replaced with your notes.")]
+    p = "/tmp/swc_jr_" ++ to_string(random_int(1, 1000000000)) ++ ".jsonl"
+    file_write(p, Agent.encode_journal(rebuilt))
+    back = Agent.replay_journal(p)
+    # The journal never carries the system message (run_headless re-prepends
+    # it), so four messages go in and four come back.
+    ok = bool_and(eqs(length(rebuilt), 5),
+                  bool_and(eqs(length(back), 4),
+                           bool_and(eqs(to_string(map_get(hd(back), 'content')), "TASK"),
+                                    bool_and(eqs(to_string(map_get(nth_at(back, 3), 'tool_call_id')), "c1"),
+                                             string_contains(to_string(map_get(nth_at(back, 2), 'content')), "Build the health endpoint")))))
+    check("compact rebuild: the compacted history replays through the journal intact", ok)
+}
+
+# One table of truth: the registry knows it, the native schema list has it
+# (a tool absent there cannot be called in native mode), and a subagent
+# cannot call it — a subagent's opts carry the PARENT's journal path.
+fun t_compact_registered() {
+    names = ToolRegistry.names_for("main")
+    in_main = in_list_s2(names, "compact")
+    schema = has_schema(ToolSchemas.all_schemas(), "compact")
+    sub_ok = ToolRegistry.allowed_in("subagent", "compact") == 'false'
+    main_ok = ToolRegistry.allowed_in("main", "compact") == 'true'
+    check("compact: registered in main, in the native schema list, blocked for subagents",
+          bool_and3(bool_and(in_main, schema), bool_and(sub_ok, main_ok),
+                    ToolRegistry.knows("compact") == 'true'))
+}
+
+fun in_list_s2(lst, item) {
+    if (length(lst) == 0) { 'false' }
+    else { if (hd(lst) == item) { 'true' } else { in_list_s2(tl(lst), item) }}
+}
+
+fun nth_at(lst, i) {
+    if (i == 0) { hd(lst) } else { nth_at(tl(lst), i - 1) }
+}
+
+fun has_schema(schemas, want) {
+    if (length(schemas) == 0) { 'false' }
+    else {
+        f = map_get(hd(schemas), 'function')
+        n = if (f == nil) { "" } else { to_string(map_get(f, 'name')) }
+        if (n == want) { 'true' } else { has_schema(tl(schemas), want) }
+    }
 }
 
 # ------------------------------------------------------------

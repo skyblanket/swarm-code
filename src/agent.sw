@@ -50,6 +50,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         skip_remaining_tools, turn_interrupted,
         args_malformed, sanitize_tool_calls, turn_cut_reason, refuse_tool_calls,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
+        compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
         profile_to_override]
 
 # ------------------------------------------------------------
@@ -462,7 +463,10 @@ fun run(opts, system_prompt_text) {
     # failure or a new clean /quit will re-stamp them.
     clear_poison()
     clear_clean_exit()
-    opts_journal = map_put(opts, 'journal_path', journal_path)
+    # The compact tool rebuilds the head of the context; the journal never
+    # carries the system prompt, so keep the launch text in opts for it.
+    opts_journal = map_put(map_put(opts, 'journal_path', journal_path),
+                           'system_prompt', system_prompt_text)
 
     history = if (length(resumed) > 0) {
         print("")
@@ -549,8 +553,12 @@ fun run_headless(opts, system_prompt_text, prompt, json_mode) {
     # resumed history already holds earlier runs' answers — a run whose LLM
     # call failed (400, server down) used to report the previous run's reply
     # as {"status":"ok"}, exit 0.
+    # The compact tool rebuilds the head of the context; a journal replay
+    # never carries the system prompt, so the text this run launched with is
+    # kept in opts for it.
+    opts_sys = map_put(opts_journal, 'system_prompt', system_prompt_text)
     run_id = uuid()
-    opts_h = map_put(map_put(opts_journal, 'headless', 'true'), 'run_id', run_id)
+    opts_h = map_put(map_put(opts_sys, 'headless', 'true'), 'run_id', run_id)
 
     # Wall clock plus the counters the --json result line reports. They live
     # in a table the loop can see (run_turn passes the SAME opts map on every
@@ -1830,6 +1838,104 @@ fun summary_texts(msgs, acc) {
             t = string_sub(c, string_length(SUMMARY_PREFIX()), string_length(c) - string_length(SUMMARY_PREFIX()))
             summary_texts(tl(msgs), if (string_length(acc) == 0) { t } else { acc ++ "\n\n" ++ t })
         } else { summary_texts(tl(msgs), acc) }
+    }
+}
+
+# ============================================================
+# compact(notes) — rebuild the context from the model's own notes
+# ============================================================
+# A `compact` tool result begins with "SWARM_CODE_COMPACT\n"; anything else
+# is an ordinary tool result. The rebuild keeps exactly five things (plan
+# decision 3): the system prompt, the original task, the notes, the last turn
+# word for word, and git diff --stat.
+#
+# The old compaction's main invariant carries over and is the reason this is
+# a rebuild and not a summary: the live task must survive verbatim, because a
+# compaction that summarized it away shipped requests with no user message.
+# The task is the FIRST user message — the card, or the message the run
+# started on — so a compact mid-task does not forget what the card said.
+fun COMPACT_RESULT_PREFIX() { "SWARM_CODE_COMPACT\n" }
+
+fun is_compact_result(result) {
+    if (string_starts_with(to_string(result), COMPACT_RESULT_PREFIX()) == 'true') { 'true' }
+    else { 'false' }
+}
+
+# "SWARM_CODE_COMPACT\n<path>\n<notes>" → the notes, or "" when the handler
+# wrote something unexpected. Exported so a test can read a rebuild's input.
+fun notes_of_compact_result(result) {
+    full = to_string(result)
+    head_len = string_length(COMPACT_RESULT_PREFIX())
+    # Named tail, not after: `after` is a reserved word (the receive clause
+    # `after N { … }`), and the parser failed on it as a variable here.
+    tail = string_sub(full, head_len, string_length(full) - head_len)
+    nl = first_newline(tail, 0)
+    if (nl < 0) { "" }
+    else { string_sub(tail, nl + 1, string_length(tail) - (nl + 1)) }
+}
+
+fun first_newline(s, i) {
+    if (i >= string_length(s)) { 0 - 1 }
+    else { if (string_sub(s, i, 1) == "\n") { i } else { first_newline(s, i + 1) }}
+}
+
+# The tail a rebuild keeps verbatim: the last message, and when that is a
+# role:'tool' result, its assistant too — a tool message without the
+# tool_call that issued it is invalid on the native wire (the same pair_start
+# rule compact_split uses).
+fun compact_tail(history) {
+    n = length(history)
+    if (n == 0) { [] }
+    else {
+        last = nth_at(history, n - 1)
+        if (map_get(last, 'role') == 'tool' && n > 1) { take_last(history, 2) }
+        else { take_last(history, 1) }
+    }
+}
+
+fun compact_rebuild(history, result, opts) {
+    sys = head_system(history, opts)
+    task = first_user(history)
+    notes = notes_of_compact_result(result)
+    tail = compact_tail(history)
+    stat = Tools.git_diff_stat()
+    ctx = "=== Compaction notes ===\n\n" ++ notes ++ "\n\n" ++
+          "=== git diff --stat ===\n" ++ stat ++ "\n\n" ++
+          "Your earlier context was replaced with these notes by the compact " ++
+          "tool. Everything not written down here is gone — the files on disk " ++
+          "and your git history are still there. Continue the task."
+    rebuilt = sys ++ [task] ++ tail ++ [LLM.new_message_user(ctx)]
+    turn_print(opts, "  " ++ UI.dim_text("(compacted: notes saved, context rebuilt from " ++
+                  to_string(length(history)) ++ " messages to " ++
+                  to_string(length(rebuilt)) ++ ")"))
+    rebuilt
+}
+
+# The system message. A journal replay never carries one (the journal
+# deliberately skips it), so a resumed run's rebuilt head comes from opts —
+# run_headless and run both store the text they were launched with.
+fun head_system(history, opts) {
+    if (length(history) > 0 && map_get(hd(history), 'role') == 'system') {
+        [hd(history)]
+    } else {
+        sp = map_get(opts, 'system_prompt')
+        if (sp == nil) { [] }
+        else { [LLM.new_message_system(to_string(sp))] }
+    }
+}
+
+# The task: the first role:'user' message. On a resumed run that is the card
+# the journal replayed, so the task survives both a restart and a compaction.
+fun first_user(history) {
+    first_user_from(history, 0)
+}
+
+fun first_user_from(history, i) {
+    if (i >= length(history)) { LLM.new_message_user("") }
+    else {
+        m = nth_at(history, i)
+        if (map_get(m, 'role') == 'user') { m }
+        else { first_user_from(history, i + 1) }
     }
 }
 
@@ -3201,6 +3307,21 @@ fun execute_all(tool_calls, history, opts) {
         show_edit_diff(name_atom, args_map, result, opts)
         had_err = if (string_starts_with(result, "error:") == 'true') { 'true' } else { 'false' }
         Log.tool_result(name_atom, string_length(result), had_err)
+        # compact(notes) rewrote the whole conversation: the result string is
+        # the rebuild instruction. Answer the call (the wire needs every
+        # tool_call id replied to), journal the rebuilt history, and stop the
+        # batch — a sibling call in the same turn was written against the old
+        # context and would run blind. The rebuilt history is short, so it
+        # starts under budget by construction and needs no overflow guard.
+        if (is_compact_result(result) == 'true') {
+            new_hist = compact_rebuild(history, result, opts)
+            answered = list_append(new_hist,
+                LLM.new_message_tool(id, "ok — context replaced with your notes. Continue the task."))
+            bump_counter(opts, 'compactions')
+            journal_sync(opts, answered)
+            skip_remaining_tools(tl(tool_calls), answered, opts)
+            answered
+        } else {
         hist_done = list_append(history, LLM.new_message_tool(id, result))
         journal_sync(opts, hist_done)
         # ESC/Ctrl-C on a tool stops the whole turn: the rest of this batch
@@ -3211,6 +3332,7 @@ fun execute_all(tool_calls, history, opts) {
             skip_remaining_tools(tl(tool_calls), hist_done, opts)
         } else {
             execute_all(tl(tool_calls), hist_done, opts)
+        }
         }
     }
 }
