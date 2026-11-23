@@ -175,6 +175,9 @@ fun main() {
         t_drop_to_last_clean_user(),
         t_trailing_turn_incomplete_detection(),
         t_context_meter_token_based(),
+        t_status_line_degrades_without_metrics(),
+        t_status_line_engine_window(),
+        t_status_line_marks_a_drop(),
         # --- bash auto-backgrounding + Background module (7 added) ---
         t_bg_fast_returns_exit_output(),
         t_bg_auto_after_ms_no_double_finalize(),
@@ -1474,9 +1477,9 @@ fun t_context_status_injected() {
     body = LLM.build_request_body(msgs, native_opts())
     ok = bool_and3(
         string_contains(body, "ctx "),
-        string_contains(body, "% used"),
-        string_contains(body, "tok"))
-    check("[ctx N% used · ...] token-based block injected into last user msg", ok)
+        string_contains(body, "%"),
+        string_contains(body, "k/"))
+    check("[ctx N% · Nk/Nk] status line injected into the last user message", ok)
 }
 
 # Regression: the context meter must be TOKEN-based, not message-count-based.
@@ -1485,8 +1488,56 @@ fun t_context_status_injected() {
 fun t_context_meter_token_based() {
     msgs = make_tiny_msgs(200, [])
     s = LLM.build_status_string(msgs, %{})
-    not_full = if (string_contains(s, "100% used") == 'true') { 'false' } else { 'true' }
-    check("context meter is token-based (200 tiny msgs NOT reported ~100% used)", not_full)
+    not_full = if (string_contains(s, "100%") == 'true') { 'false' } else { 'true' }
+    check("context meter is token-based (200 tiny msgs NOT reported 100%)", not_full)
+}
+
+# A metrics endpoint that is down, slow, or not a strata server must not
+# take the status line with it: the context part is local and always shows,
+# and every engine part is simply left off.
+fun t_status_line_degrades_without_metrics() {
+    msgs = [LLM.new_message_system("s"), LLM.new_message_user("do the thing")]
+    s = LLM.status_line(msgs, %{endpoint: "http://127.0.0.1:1/v1/chat/completions"})
+    ctx_only = bool_and(string_contains(s, "ctx "),
+                         bool_and(string_contains(s, "engine tok/s") == 'false',
+                                  string_contains(s, "waiting") == 'false'))
+    off = LLM.status_line(msgs, %{endpoint: "http://127.0.0.1:1/v1/chat/completions"})
+    check("status line: shows the context part and omits the engine parts when /metrics is down",
+          bool_and(ctx_only, string_length(off) > 0))
+}
+
+# The engine's own window beats SWARM_CODE_MAX_TOKENS: the point of the line
+# is to be honest about room left, and /metrics knows the real one.
+fun t_status_line_engine_window() {
+    eng = %{engine: %{max_context: 262144}, hardware: %{tok_s: 110.67}, live: %{waiting: 2}}
+    speed = LLM.engine_part(eng, %{})
+    wait = LLM.waiting_part(eng)
+    maxc = LLM.engine_max_context(eng)
+    ok = bool_and(string_contains(to_string(speed), "engine 110 tok/s") == 'true',
+                  bool_and(to_string(wait) == "waiting 2",
+                           bool_and(to_string(maxc) == "262144",
+                                    to_string(LLM.engine_max_context(%{})) == "nil")))
+    check("status line: engine tok/s rounds, waiting shows, and max_context comes from /metrics", ok)
+}
+
+# A drop in speed is the signal the plan cares about — a stall looks like a
+# slow engine — so the previous number stays on the line.
+fun t_status_line_marks_a_drop() {
+    slow = %{hardware: %{tok_s: 40}}
+    t = %{llm_stats_table: metrics_tbl_for(110)}
+    s = LLM.engine_part(slow, t)
+    up = %{hardware: %{tok_s: 200}}
+    t2 = %{llm_stats_table: metrics_tbl_for(110)}
+    s2 = LLM.engine_part(up, t2)
+    check("status line: a slower engine names the speed it fell from, a faster one does not",
+          bool_and(string_contains(to_string(s), "(was 110)") == 'true',
+                   string_contains(to_string(s2), "(was") == 'false'))
+}
+
+fun metrics_tbl_for(n) {
+    t = ets_new()
+    ets_put(t, 'engine_tok_s_prev', n)
+    t
 }
 
 fun make_tiny_msgs(n, acc) {

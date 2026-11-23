@@ -55,7 +55,8 @@ export [
     inject_context_status, build_status_string,
     routed_collect, maybe_large_context_hint,
     context_window_tokens, context_budget_tokens, budget_for_window,
-    response_tools, extract_tool_calls, usage_totals
+    response_tools, extract_tool_calls, usage_totals,
+    status_line, engine_part, waiting_part, engine_max_context
 ]
 
 # ============================================================
@@ -569,18 +570,16 @@ fun build_image_blocks(attachments, acc) {
 }
 
 # ------------------------------------------------------------
-# inject_context_status — passive token/message meter on every turn
+# inject_context_status — the status line, on every turn
 # ------------------------------------------------------------
-# Appends a small <context_status>…</context_status> block to the
-# last user message so the model is ambient-aware of how close it
-# is to the auto-compactor. Replaces the explicit context_meter
-# tool — the agent shouldn't have to remember to check its own
-# budget.
+# Appends a small [ctx 42% · 112k/262k · engine 110 tok/s · you 3 tok/s]
+# block to the last user or tool message, so the model is ambient-aware of
+# how much room is left and how fast it is going. The agent shouldn't have
+# to remember to check its own budget, and mid-turn the newest message is a
+# tool result — that is exactly when a long turn needs to see the line.
 #
-# Wording is "N% room until compaction" using the TIGHTER of the
-# two compactor triggers: 120-message threshold (Agent.compact_threshold)
-# OR token budget (max_tokens - output_reserve - compact_buffer).
-# Whichever is closer to firing is the one shown.
+# The percentage is of the engine's real window when /metrics reports one,
+# of the compaction budget otherwise.
 fun inject_context_status(messages, opts) {
     n = length(messages)
     if (n == 0) { messages }
@@ -588,7 +587,10 @@ fun inject_context_status(messages, opts) {
         last_idx = n - 1
         last_msg = nth(messages, last_idx)
         role = map_get(last_msg, 'role')
-        if (role != 'user') { messages }
+        # 'tool' too: mid-turn the newest thing the model is about to read
+        # is a tool result, and that is exactly when a long turn needs to
+        # see the status and compact.
+        if (role != 'user' && role != 'tool') { messages }
         else {
             content = map_get(last_msg, 'content')
             if (is_list(content) == 'true') { messages }
@@ -608,28 +610,202 @@ fun inject_context_status(messages, opts) {
     }
 }
 
-fun build_status_string(messages, opts) {
-    # The same budget the compactor triggers on (always >= 1, so the
-    # division below can't trap on a degenerate env).
-    tok_budget = context_budget_tokens()
+fun build_status_string(messages, opts) { status_line(messages, opts) }
 
-    # Use the server's real prompt-token count once we have it; fall back to a
-    # char/4 estimate before the first response.
+# The status line every turn carries, appended to the last user or tool
+# message (plan decision 3): how full the context is, the engine's speed, and
+# the agent's own.
+#
+#   ctx 42% · 112k/262k · engine 110 tok/s (was 40) · you 3 tok/s · waiting 2
+#
+# The percentages are of the engine's real window when /metrics reports one, of
+# the compaction budget otherwise — the point is to be honest about how much
+# room is left, and the engine knows better than SWARM_CODE_MAX_TOKENS.
+# Every part degrades on its own: a metrics endpoint that is down, slow, or not
+# a strata server just leaves its words off the line. The context part is
+# computed locally and always shows.
+fun status_line(messages, opts) {
+    eng = engine_metrics(opts)
+    max_ctx = engine_max_context(eng)
+    tok_budget = if (max_ctx != nil) { max_ctx } else { context_budget_tokens() }
     last_pt = last_prompt_tokens(opts)
-    tok_used = if (last_pt != nil) { last_pt }
-               else { rough_token_estimate(messages, 0) }
-
-    # % used (0% empty, 100% full) — TOKEN-ONLY, matching claude-code. Context
-    # fullness is about tokens, not message count, and we compact on this same
-    # token budget (see Agent.context_budget_tokens), so the meter tracks the
-    # actual compaction trigger. A long run of small messages no longer reads as
-    # "100% full" when the real token usage is a fraction of the budget.
+    tok_used = if (last_pt != nil) { last_pt } else { rough_token_estimate(messages, 0) }
     tok_used_pct = (tok_used * 100) / tok_budget
     tok_pos = if (tok_used_pct < 0) { 0 } else { tok_used_pct }
     pct = if (tok_pos > 100) { 100 } else { tok_pos }
+    parts = ["ctx " ++ to_string(pct) ++ "% · " ++
+             fmt_k(tok_used) ++ "/" ++ fmt_k(tok_budget)]
+    parts = append_if(parts, engine_part(eng, opts))
+    parts = append_if(parts, own_speed_part(opts))
+    parts = append_if(parts, waiting_part(eng))
+    join_with(parts, " · ")
+}
 
-    "ctx " ++ to_string(pct) ++ "% used · " ++
-    fmt_k(tok_used) ++ "/" ++ fmt_k(tok_budget) ++ " tok"
+fun append_if(parts, part) {
+    if (part == nil) { parts } else { list_append(parts, to_string(part)) }
+}
+
+fun join_with(parts, sep) {
+    if (length(parts) == 0) { "" }
+    else {
+        if (length(parts) == 1) { hd(parts) }
+        else { hd(parts) ++ sep ++ join_with(tl(parts), sep) }
+    }
+}
+
+# "engine 110 tok/s (was 40)" — the "(was)" only when it dropped, since that
+# is the signal the plan cares about: a stall looks like a slow engine.
+fun engine_part(eng, opts) {
+    cur = eng_tok_s(eng)
+    if (cur == nil) { nil }
+    else {
+        prev = engine_prev_tok_s(opts)
+        was = if (prev == nil) { "" }
+              else { if (prev > cur) { " (was " ++ to_string(prev) ++ ")" } else { "" }}
+        "engine " ++ to_string(cur) ++ " tok/s" ++ was
+    }
+}
+
+# "you 3 tok/s" — what this agent got out of the last turn, from the usage the
+# server reported. Nil until the first reply has come back.
+fun own_speed_part(opts) {
+    ct = last_completion_tokens(opts)
+    lat = last_latency_ms(opts)
+    if (ct == nil || lat == nil || lat <= 0) { nil }
+    else { "you " ++ to_string((ct * 1000) / lat) ++ " tok/s" }
+}
+
+# "waiting 2" — requests queued behind this one. Worth naming: it tells the
+# model the engine is busy with others, not that it has slowed down.
+fun waiting_part(eng) {
+    w = eng_waiting(eng)
+    if (w == nil || w <= 0) { nil } else { "waiting " ++ to_string(w) }
+}
+
+# ------------------------------------------------------------
+# Engine metrics — the same /metrics every swarm watch reads
+# ------------------------------------------------------------
+# A per-agent HTTP call every turn would add a request and its latency to the
+# critical path, so the last fetch is cached and refetched only after
+# METRICS_TTL_MS. A nil result is still cached: a down endpoint is probed once
+# per TTL, not once per turn.
+fun METRICS_TTL_MS() { 3000 }
+
+fun engine_metrics(opts) {
+    table = metrics_table(opts)
+    if (table == nil) { fetch_engine_metrics(opts) }
+    else {
+        cached = ets_get(table, 'metrics')
+        at = ets_get(table, 'metrics_at')
+        fresh = if (at == nil) { 'false' }
+                else { if (timestamp() - to_int(at) < METRICS_TTL_MS()) { 'true' } else { 'false' }}
+        if (fresh == 'true') {
+            if (cached == nil) { nil } else { json_decode(to_string(cached)) }
+        } else {
+            body = fetch_engine_metrics(opts)
+            ets_put(table, 'metrics', body)
+            ets_put(table, 'metrics_at', timestamp())
+            eng = if (body == nil) { nil } else { json_decode(to_string(body)) }
+            remember_engine_speed(opts, eng)
+            eng
+        }
+    }
+}
+
+# SWARM_CODE_ENGINE_METRICS=0 skips the call entirely — the line then shows
+# context and the agent's own speed, which is all that is true without the
+# engine.
+fun fetch_engine_metrics(opts) {
+    if (getenv("SWARM_CODE_ENGINE_METRICS") == "0") { nil }
+    else {
+        url = metrics_url_for(endpoint_of(opts))
+        refused = Config.endpoint_refusal(url)
+        if (refused != nil) { nil }
+        else {
+            # A metrics endpoint that hangs must not hang the turn.
+            r = http_request(url, %{method: "GET", timeout_ms: 1000})
+            if (is_map(r) == 'true' && map_get(r, 'status') == 200) { map_get(r, 'body') }
+            else { nil }
+        }
+    }
+}
+
+fun metrics_table(opts) { map_get(opts, 'llm_stats_table') }
+
+fun endpoint_of(opts) {
+    e = map_get(opts, 'endpoint')
+    if (e == nil) { "" } else { to_string(e) }
+}
+
+# http://host:8124/v1/chat/completions → http://host:8124/metrics
+fun metrics_url_for(u) {
+    k = string_index_of(u, "/v1/")
+    if (k < 0) { u ++ "/metrics" } else { string_sub(u, 0, k) ++ "/metrics" }
+}
+
+# The numbers live at hardware.tok_s and live.waiting on a strata server. A
+# vLLM server answers /metrics with Prometheus text, which json_decode rejects,
+# so these return nil and the line simply omits them.
+fun eng_tok_s(eng) {
+    if (eng == nil) { nil }
+    else {
+        hw = map_get(eng, 'hardware')
+        if (hw == nil) { nil } else { to_int_or_nil(map_get(hw, 'tok_s')) }
+    }
+}
+
+fun eng_waiting(eng) {
+    if (eng == nil) { nil }
+    else {
+        live = map_get(eng, 'live')
+        if (live == nil) { nil } else { to_int_or_nil(map_get(live, 'waiting')) }
+    }
+}
+
+fun engine_max_context(eng) {
+    if (eng == nil) { nil }
+    else {
+        e = map_get(eng, 'engine')
+        if (e == nil) { nil }
+        else {
+            m = to_int_or_nil(map_get(e, 'max_context'))
+            if (m != nil && m > 0) { m } else { nil }
+        }
+    }
+}
+
+# The speed the line showed on its previous fetch, so a drop reads as
+# "(was 40)" instead of a bare number.
+fun engine_prev_tok_s(opts) {
+    table = metrics_table(opts)
+    if (table == nil) { nil }
+    else {
+        v = ets_get(table, 'engine_tok_s_prev')
+        if (v == nil) { nil } else { to_int_or_nil(v) }
+    }
+}
+
+fun remember_engine_speed(opts, eng) {
+    table = metrics_table(opts)
+    cur = eng_tok_s(eng)
+    if (table == nil || cur == nil) { 'ok' }
+    else { ets_put(table, 'engine_tok_s_prev', cur) }
+}
+
+# A JSON null is nil and a float is a float; to_int on either must not trap.
+fun to_int_or_nil(v) {
+    if (v == nil) { nil }
+    else { to_int(v) }
+}
+
+fun last_completion_tokens(opts) {
+    table = map_get(opts, 'llm_stats_table')
+    if (table == nil) { nil } else { to_int_or_nil(ets_get(table, 'completion_tokens')) }
+}
+
+fun last_latency_ms(opts) {
+    table = map_get(opts, 'llm_stats_table')
+    if (table == nil) { nil } else { to_int_or_nil(ets_get(table, 'last_latency_ms')) }
 }
 
 # ------------------------------------------------------------

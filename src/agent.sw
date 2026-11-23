@@ -2311,6 +2311,13 @@ fun run_turn(history, opts, step) {
         # One LLM call this run — the --json result line reports it. (A
         # subagent's opts carry no counters, so this is a no-op there.)
         bump_counter(opts, 'turns')
+        # The same line the model is handed (LLM.status_line), so a stall or a
+        # full context is visible to whoever is watching, not only to the agent.
+        # Headless stdout is the captured result — keep it clean; --json carries
+        # these numbers.
+        if (map_get(opts, 'headless') != 'true' && map_get(opts, 'wake_turn') != 'true') {
+            turn_print(opts, "  " ++ UI.dim_text(LLM.status_line(hist_send, opts)))
+        }
         result = LLM.chat(hist_send, opts)
         debug_env = getenv("SWARM_CODE_DEBUG")
         if (debug_env == "1" && result != nil) {
