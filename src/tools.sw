@@ -32,7 +32,8 @@ import TestRunner
 import PathGuard
 import CommandGuard
 
-export [exec_raw, max_output_bytes, notes_ok, notes_error, notes_missing_sections]
+export [exec_raw, max_output_bytes, notes_ok, notes_error, notes_missing_sections,
+       section_present, COMPACT_MARKER]
 
 # Per-tool output caps. A single 6 KB global cap starved test/build/grep
 # output (the failing assertion or the matching line got chopped, hiding the
@@ -95,7 +96,7 @@ fun missing_loop(sections, notes, acc) {
     else {
         s = hd(sections)
         rest = tl(sections)
-        if (has_heading(notes, s) == 'true') { missing_loop(rest, notes, acc) }
+        if (section_present(notes, s) == 'true') { missing_loop(rest, notes, acc) }
         else { missing_loop(rest, notes, list_append(acc, s)) }
     }
 }
@@ -123,6 +124,59 @@ fun notes_headings(lines, acc) {
 fun has_heading(notes, section) {
     hs = notes_headings(string_split(to_string(notes), "\n"), [])
     in_list_s(hs, section)
+}
+
+# A section is there when a heading line is exactly the name, or starts with
+# it followed by a separator — "## Goal", "## Goal — write the endpoint",
+# "## Goal: none". Real models write the second form, and rejecting it sent
+# them back "missing headings: Goal, Done, Files, …" on notes that named all
+# six, so they retried with the same prose and the ceiling kept firing.
+fun section_present(notes, section) {
+    section_present_from(string_split(to_string(notes), "\n"), section, 0)
+}
+
+fun section_present_from(lines, section, i) {
+    if (i >= length(lines)) { 'false' }
+    else {
+        line = to_string(nth_at(lines, i))
+        if (head_is_section(line, section) == 'true') { 'true' }
+        else { section_present_from(lines, section, i + 1) }
+    }
+}
+
+fun head_is_section(line, section) {
+    if (string_starts_with(line, "#") != 'true') { 'false' }
+    else {
+        body = string_trim(string_replace(line, "#", ""))
+        if (body == section) { 'true' }
+        else {
+            n = string_length(section)
+            if (string_length(body) <= n) { 'false' }
+            else {
+                pre = string_sub(body, 0, n)
+                if (pre != section) { 'false' }
+                else {
+                    # The separator is the first thing after the name
+                    # ("Goal: x") or after one space ("Goal — x").
+                    # Real notes use the second form, and that was the shape the
+                    # live run's notes had.
+                    nxt = string_sub(body, n, 1)
+                    rest = if (nxt == " ") { string_sub(body, n + 1, string_length(body) - (n + 1)) }
+                           else { string_sub(body, n, string_length(body) - n) }
+                    rest = string_trim(rest)
+                    if (string_length(rest) == 0) { 'false' }
+                    else {
+                        # string_sub slices BYTES, so an em-dash needs
+                        # starts_with, not a one-character read.
+                        if (string_starts_with(rest, ":") == 'true' ||
+                            string_starts_with(rest, "-") == 'true' ||
+                            string_starts_with(rest, "—") == 'true') { 'true' }
+                        else { 'false' }
+                    }
+                }
+            }
+        }
+    }
 }
 
 # A heading with nothing under it — the next non-blank thing is another
@@ -184,7 +238,7 @@ fun empty_sections(sections, notes, acc) {
     else {
         s = hd(sections)
         rest = tl(sections)
-        if (has_heading(notes, s) == 'true' && heading_empty(notes, s) == 'true') {
+        if (section_present(notes, s) == 'true' && heading_empty(notes, s) == 'true') {
             empty_sections(rest, notes, list_append(acc, s))
         } else { empty_sections(rest, notes, acc) }
     }
@@ -206,11 +260,11 @@ fun notes_error(notes) {
             parts = []
             if (length(missing) > 0) {
                 parts = list_append(parts,
-                    "missing headings: " ++ join_secs(missing, ""))
+                    "missing headings: " ++ join_secs(missing, ", "))
             }
             if (length(empties) > 0) {
                 parts = list_append(parts,
-                    "headings with nothing under them: " ++ join_secs(empties, ""))
+                    "headings with nothing under them: " ++ join_secs(empties, ", "))
             }
             "error: your notes are incomplete (" ++ join_secs(parts, "; ") ++
             "). Required headings, each with content under it: Goal, Done, " ++
@@ -220,13 +274,19 @@ fun notes_error(notes) {
     }
 }
 
-fun join_secs(lst, acc) {
+# Join `lst` with `sep`. The second argument is the separator — the loop used
+# to treat it as the running accumulator, so join_secs(parts, "; ") began
+# already holding "; ", prefixed its first element with it as well, and the
+# notes error read "incomplete (; , missing headings: …)".
+fun join_secs(lst, sep) { join_secs_with(lst, sep, "", 'true') }
+
+fun join_secs_with(lst, sep, acc, first) {
     if (length(lst) == 0) { acc }
     else {
-        e = hd(lst)
+        e = to_string(hd(lst))
         rest = tl(lst)
-        if (string_length(acc) == 0) { join_secs(rest, e) }
-        else { join_secs(rest, acc ++ ", " ++ e) }
+        next_acc = if (first == 'true') { e } else { acc ++ sep ++ e }
+        join_secs_with(rest, sep, next_acc, 'false')
     }
 }
 
