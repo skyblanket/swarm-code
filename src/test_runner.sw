@@ -326,10 +326,12 @@ fun main() {
         # --- the compaction backstop ---
         t_backstop_ceiling_math(),
         t_backstop_ceiling_reads_the_current_history(),
+        t_compact_notes_live_run_string(),
         t_backstop_floor_blocks_an_unusable_ceiling(),
         t_backstop_notes_ask_names_sections(),
         t_backstop_reads_queued_compact(),
         t_backstop_notes_from_prose(),
+        t_backstop_last_words_are_the_most_recent(),
         # --- compact(notes): the model's own compaction ---
         t_compact_notes_sections_required(),
         t_compact_notes_inline_headings(),
@@ -4321,6 +4323,42 @@ fun s_of(n) { s_of_from(n, "") }
 
 fun s_of_from(n, acc) {
     if (n <= 0) { acc } else { s_of_from(n - 10, acc ++ "abcdefghij") }
+}
+
+# The notes the live run wrote, and compact refused anyway: six inline
+# headings each with its content on the same line. Presence accepted the
+# shape; emptiness is a separate scan and was the one still rejecting it.
+# A heading with nothing under it must still be rejected.
+fun t_compact_notes_live_run_string() {
+    live = "## Goal — build tiny Python calculator library, one file per turn, no subagents.\n\n## Done — calc.py written with add/sub/mul/div. Ran tests: 5 passed, 0 failed.\n\n## Files — calc.py; test_calc.py.\n\n## Hypothesis — only README.md and the commit remain.\n\n## Errors — none so far.\n\n## Next — write README.md then git commit."
+    gap = "## Goal\ncontent\n\n## Done\n\n## Files\nc\n\n## Hypothesis\nc\n\n## Errors\nc\n\n## Next\nc"
+    inline_validates = Tools.notes_ok(live) == 'true'
+    no_error = string_length(Tools.notes_error(live)) == 0
+    empty_heading_fails = Tools.notes_ok(gap) == 'false'
+    check("compact notes: the live run's inline notes validate, and a heading with nothing after it does not",
+          bool_and3(inline_validates, no_error, empty_heading_fails))
+}
+
+
+# force_compact takes the notes from the model's most recent words. The scan
+# used to walk the whole history and keep overwriting its accumulator, so it
+# handed back the OLDEST assistant message — the first turn, a pure tool call
+# whose content is empty — and the notes sitting in the last message were
+# thrown away, turn after turn, while the run kept asking for them.
+fun t_backstop_last_words_are_the_most_recent() {
+    notes = "## Goal — finish the endpoint\n\n## Done — wrote it\n\n## Files — src/x.sw\n\n## Hypothesis — it works\n\n## Errors — none\n\n## Next — commit"
+    h = [LLM.new_message_system("s"),
+         LLM.new_message_user("task"),
+         LLM.new_message_assistant("", [%{id: "c1", name: "bash", arguments: "{}"}], nil),
+         LLM.new_message_tool("c1", "ok"),
+         LLM.new_message_assistant(notes, [], nil)]
+    got = Agent.last_assistant_content(h)
+    # The tool-call turn's content is empty: it must be skipped, not returned.
+    took_the_notes = string_contains(got, "finish the endpoint") == 'true'
+    empty_history = Agent.last_assistant_content([LLM.new_message_system("s"),
+                        LLM.new_message_assistant("", [], nil)])
+    check("backstop: the last words are the most recent non-empty reply, not the first",
+          bool_and(took_the_notes, to_string(empty_history) == ""))
 }
 
 # ------------------------------------------------------------

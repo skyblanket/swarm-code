@@ -52,7 +52,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
         compact_at_percent, compact_ceiling, at_compact_ceiling, notes_ask, queued_compact_notes,
-        notes_from_text, rebuild_floor_tokens, headless_result, profile_to_override]
+        notes_from_text, last_assistant_content, rebuild_floor_tokens, headless_result, profile_to_override]
 
 # ------------------------------------------------------------
 # Context budget — token-based, sourced from server usage
