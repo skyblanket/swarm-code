@@ -85,7 +85,19 @@ fun validate_write(path) {
     if (bypass == "1") { "ok" }
     else {
         rp = resolve_path(path)
-        _write_check(rp)
+        _root_check(rp)
+    }
+}
+
+fun _root_check(rp_raw) {
+    root_env = getenv("SWARM_CODE_ROOT")
+    if (root_env == nil || string_trim(to_string(root_env)) == "") {
+        _write_check(rp_raw)
+    } else {
+        root = string_trim(resolve_path(to_string(root_env)))
+        root = if (string_ends_with(root, "/") == 'true') { string_sub(root, 0, string_length(root) - 1) } else { root }
+        if (rp_raw == root || string_starts_with(rp_raw, root ++ "/") == 'true') { _write_check(rp_raw) }
+        else { "error: outside the card's worktree: " ++ to_string(rp_raw) }
     }
 }
 

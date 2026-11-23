@@ -496,7 +496,10 @@ fun drain_stdin_keys() {
 # The command goes in on its own lines (see Util.noninteractive_wrap), so a
 # trailing `# comment` or a final heredoc terminator can't eat the wrapper.
 fun noninteractive_wrap(user_cmd) {
-    Util.noninteractive_wrap(user_cmd)
+    root = getenv("SWARM_CODE_ROOT")
+    root_env = if (root == nil || string_trim(to_string(root)) == "") { "" }
+               else { "cd " ++ Util.shell_q(to_string(root)) ++ " && " }
+    Util.noninteractive_wrap(root_env ++ to_string(user_cmd))
 }
 
 fun bash_max_lines() { 100 }
