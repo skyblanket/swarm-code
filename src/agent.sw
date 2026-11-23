@@ -2521,10 +2521,15 @@ fun run_turn(history, opts, step) {
         } else { opts }
         backstop = if (at_ceiling != 'true' || ceiling_unusable == 'true') { nil }
                    else { if (asked == 'true') {
-                # Already asked and still at the ceiling — the model answered
-                # with prose instead of the call, or the ask landed mid-batch.
-                # Rebuild from what it wrote rather than ask a second time.
-                force_compact(history, opts)
+                # This ceiling crossing is already handled: we asked, and the
+                # model answers it in one of two places — the no-tool-call
+                # branch rebuilds from its prose, the post-exec branch rebuilds
+                # if it calls compact. Force nothing here. After a rebuild the
+                # tail is a tool result carrying no queued call, so forcing
+                # would fall back to the LAST non-empty assistant — the same
+                # notes — and compact the same thing again, every turn.
+                # If nothing gets under the ceiling, the size guard trims.
+                nil
                 } else {
                     turn_print(opts, "  " ++ UI.dim_text("(context at " ++ to_string(effective) ++
                           " tokens, the " ++ to_string(compact_at_percent()) ++
@@ -2554,30 +2559,20 @@ fun run_turn(history, opts, step) {
             } else { trimmed }
         } else { history }}
 
-        # The flag rides on opts, which every recursion below passes on. A
-        # misconfigured ceiling carries its warning; the ask sets the flag; a
-        # rebuild — the backstop's own force_compact, or a compact call the
-        # model ran this turn — clears it, because the ceiling it answered is
-        # gone. Without the clear one early compaction silenced the backstop
-        # for the rest of the run.
-        rebuilt_here = if (backstop != nil && length(backstop) < length(history)) { 'true' }
-                       else { 'false' }
-        # A rebuild that is STILL at the ceiling means something we could not
-        # bound grew it: the git diff --stat a rebuild always carries. Keep the
-        # ask answered so the run does not ask forever; the size guard trims.
-        rebuild_still_high = if (rebuilt_here == 'true' && at_compact_ceiling(approx_tokens(backstop), budget_t, opts) == 'true') { 'true' }
-                             else { 'false' }
-        clear_ask = if (rebuilt_here == 'true' && rebuild_still_high != 'true') { 'true' }
-                    else { 'false' }
+        # The flag rides on opts, which every recursion below passes on. It is
+        # the "this ceiling crossing is already handled" marker, and it has
+        # exactly three writers: the ask sets it, a rebuild that got under the
+        # ceiling clears it (post-exec and prose branches), and a rebuild that
+        # did NOT get under it keeps it set — the ceiling is a misconfiguration
+        # then, and the size guard past budget is the one that can help.
+        #
+        # Nothing rebuilds before the LLM call, so there is nothing to read
+        # back here; the earlier version of this block did, and after a rebuild
+        # it re-read the same notes and compacted them again, every turn.
         hist_opts = if (ceiling_unusable == 'true') { warned_once }
                     else { if (did_ask == 'true') { map_put(opts, 'compact_asked', 'true') }
-                    else { if (clear_ask == 'true') { map_put(opts, 'compact_asked', nil) }
-                    else { if (rebuild_still_high == 'true') {
-                        turn_print(opts, "  " ++ UI.dim_text("(a rebuild is still over the " ++
-                              to_string(compact_at_percent()) ++ "% ceiling — the git diff a " ++
-                              "rebuild carries is that big; leaving it to the size guard.)"))
-                        map_put(opts, 'compact_asked', 'true')
-                    } else { opts }}}}
+                    else { opts }}
+        hist_send = working_hist
         hist_send = working_hist
 
         # One LLM call this run — the --json result line reports it. (A
@@ -2697,7 +2692,16 @@ fun run_turn(history, opts, step) {
                 asked_rebuilt = if (asked_before == 'true') { force_compact(with_assistant, hist_opts) }
                                 else { nil }
                 if (asked_rebuilt != nil) {
-                    run_turn(asked_rebuilt, map_put(hist_opts, 'compact_asked', nil), step + 1)
+                    # Clear the handled flag only if the rebuild actually got
+                    # under the ceiling. A too-low SWARM_CODE_COMPACT_AT can
+                    # rebuild to a context that is STILL over it — then keep
+                    # it handled and let the size guard trim past budget rather
+                    # than ask for the same notes again.
+                    cleared = if (at_compact_ceiling(approx_tokens(asked_rebuilt), budget_t, hist_opts) == 'true') { 'false' }
+                              else { 'true' }
+                    next_h = if (cleared == 'true') { map_put(hist_opts, 'compact_asked', nil) }
+                             else { hist_opts }
+                    run_turn(asked_rebuilt, next_h, step + 1)
                 } else { if (asked_before == 'true') {
                     # The ask came back, but its notes did not validate and
                     # nothing was queued: the mechanical guard catches it
@@ -2760,12 +2764,20 @@ fun run_turn(history, opts, step) {
                     post_exec
                 } else {
                     # A history SHORTER than the one we handed in was rebuilt
-                    # by compact — its ceiling is cleared, so the ask can fire
-                    # again later instead of staying answered for the run.
+                    # by the model's own compact call. Clear the handled flag
+                    # only if that rebuild got under the ceiling — a too-low
+                    # SWARM_CODE_COMPACT_AT rebuilds to a context still over
+                    # it, and keeping it handled stops the next turn asking
+                    # again; the size guard trims past budget. A turn that
+                    # did not rebuild leaves the flag as it was: a normal turn
+                    # must never mark itself handled, or it would suppress the
+                    # ask the next time the ceiling is crossed.
                     rebuilt_now = if (length(post_exec) < length(with_assistant)) { 'true' }
                                   else { 'false' }
                     next_opts = if (rebuilt_now == 'true') {
-                        map_put(meter_opts, 'compact_asked', nil)
+                        if (at_compact_ceiling(approx_tokens(post_exec), budget_t, meter_opts) == 'true') {
+                            map_put(meter_opts, 'compact_asked', 'true')
+                        } else { map_put(meter_opts, 'compact_asked', nil) }
                     } else { meter_opts }
                     run_turn(with_repeat_notice(post_exec, hist_opts), next_opts, step + 1)
                 }
