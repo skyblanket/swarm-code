@@ -51,7 +51,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         args_malformed, sanitize_tool_calls, turn_cut_reason, refuse_tool_calls,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
-        compact_at_percent, compact_ceiling, notes_ask, queued_compact_notes,
+        compact_at_percent, compact_ceiling, at_compact_ceiling, notes_ask, queued_compact_notes,
         notes_from_text, headless_result, profile_to_override]
 
 # ------------------------------------------------------------
@@ -100,27 +100,45 @@ fun compact_at_percent() {
 
 fun compact_ceiling(budget_t) { (budget_t * compact_at_percent()) / 100 }
 
+# At the ceiling on the CURRENT history. `est` is an estimate of what we are
+# about to send, never the previous reply's prompt_tokens: after a rebuild the
+# old numbers describe a history that no longer exists, and keeping them as
+# the trigger made a compact fire again on the context it had just shrunk.
+# A subagent never gets the backstop — it can't call compact (its opts carry
+# the parent's journal path), so forcing one there would rewrite the parent's
+# journal, and the mechanical guard is its compaction.
+fun at_compact_ceiling(est, budget_t, opts) {
+    if (map_get(opts, 'is_subagent') == 'true') { 'false' }
+    else { if (est >= compact_ceiling(budget_t)) { 'true' } else { 'false' }}
+}
+
 # The ask. The headings are spelled out because the notes are what survives,
 # and a set that only names them comes back rejected by the compact tool.
 fun notes_ask() {
-    "Your context has reached the compaction ceiling. Write your notes and " ++
-    "call compact as the ONLY tool call in this turn — everything not in the " ++
-    "notes is gone after it.
+    "Your context has reached the compaction ceiling. Write your notes and" ++
+    "call compact as the ONLY tool call in this turn — everything not in" ++
+    "the notes is gone after it." ++
 
-" ++
-    "Notes are markdown with these headings, each with real content under it:
-" ++
-    "## Goal — the task, in one or two lines
-" ++
-    "## Done — what is finished, with commit hashes if you made any
-" ++
-    "## Files — each file you changed and why
-" ++
-    "## Hypothesis — what you believe about the problem right now
-" ++
-    "## Errors — the exact errors with file and line numbers, not 'a few issues'
-" ++
-    "## Next — the single next step"
+
+    "Notes are markdown with these headings, each with real content" ++
+    "under it:" ++
+
+    "## Goal — the task, in one or two lines" ++
+
+    "## Done — what is finished, with commit hashes if you made any" ++
+
+    "## Files — each file you changed and why" ++
+
+    "## Hypothesis — what you believe about the problem right now" ++
+
+    "## Errors — the exact errors with file and line numbers, not a few issues" ++
+
+    "## Next — the single next step" ++
+
+
+    "A heading and its text may share a line '## Goal — finish the" ++
+    "endpoint' or sit on separate lines. Do not repeat the ask: answer" ++
+    "it with the compact call."
 }
 
 # The harness-side compact: the notes the model wrote, saved and rebuilt
@@ -193,11 +211,18 @@ fun force_compact(history, opts) {
     }
 }
 
-# Notes a compact call in this turn's history is carrying but has not been
-# dispatched yet — the ceiling can cross while a batch is mid-flight.
+# Notes a compact call is carrying but has not been dispatched yet: only the
+# turn's own tail can be undispatched, and a rebuilt history keeps the last
+# turn verbatim — that turn's compact call already ran, so scanning further
+# back would re-run it.
 fun queued_compact_notes(history) {
     n = length(history)
-    queued_compact_at(history, n - 1, "")
+    if (n == 0) { "" }
+    else {
+        m = nth_at(history, n - 1)
+        tcs = map_get(m, 'tool_calls')
+        if (tcs == nil) { "" } else { first_compact_args(tcs, "") }
+    }
 }
 
 fun queued_compact_at(history, i, acc) {
@@ -2456,8 +2481,10 @@ fun run_turn(history, opts, step) {
         #
         # A compact that just happened lands at ~70% of budget, safely under
         # the ceiling, so it cannot immediately re-fire.
-        ceiling = compact_ceiling(budget_t)
-        at_ceiling = if (effective >= ceiling && map_get(opts, 'is_subagent') != 'true') { 'true' } else { 'false' }
+        # The ceiling reads the CURRENT history (est), not the last reply's
+        # server count; the conservative max() stays on over_budget below,
+        # where a too-large request is the real cost.
+        at_ceiling = at_compact_ceiling(est, budget_t, opts)
         asked = map_get(opts, 'compact_asked')
         backstop = if (at_ceiling != 'true') { nil }
                    else { if (asked == 'true') {
@@ -2493,11 +2520,30 @@ fun run_turn(history, opts, step) {
             } else { trimmed }
         } else { history }}
 
-        # The flag rides on opts, which every recursion below passes on. Only
-        # the ask sets it: a force rebuilds and so clears the ceiling on its
-        # own, and if it cannot rebuild the mechanical guard catches it.
+        # The flag rides on opts, which every recursion below passes on. The
+        # ask sets it; a rebuild — the backstop's own force_compact, or a
+        # compact call the model ran this turn — clears it, because the ceiling
+        # it answered is gone. Without the clear one early compaction silenced
+        # the backstop for the rest of the run.
+        rebuilt_here = if (backstop != nil && length(backstop) < length(history)) { 'true' }
+                       else { 'false' }
+        # A rebuild that is STILL at the ceiling means the ceiling sits below
+        # the context a rebuild makes — at SWARM_CODE_COMPACT_AT=18 the system
+        # prompt alone is over it. Then notes -> rebuild -> still at the ceiling
+        # -> ask would loop for the rest of the run, so the ask stays answered
+        # and the mechanical guard trims instead.
+        rebuild_still_high = if (rebuilt_here == 'true' && at_compact_ceiling(approx_tokens(backstop), budget_t, opts) == 'true') { 'true' }
+                             else { 'false' }
+        clear_ask = if (rebuilt_here == 'true' && rebuild_still_high != 'true') { 'true' }
+                    else { 'false' }
         hist_opts = if (did_ask == 'true') { map_put(opts, 'compact_asked', 'true') }
-                    else { opts}
+                    else { if (clear_ask == 'true') { map_put(opts, 'compact_asked', nil) }
+                    else { if (rebuild_still_high == 'true') {
+                        turn_print(opts, "  " ++ UI.dim_text("(the rebuilt context is still over the " ++
+                              to_string(compact_at_percent()) ++ "% ceiling — SWARM_CODE_COMPACT_AT is " ++
+                              "below what a rebuild needs; trimming instead of asking again)"))
+                        map_put(opts, 'compact_asked', 'true')
+                    } else { opts }}}
         hist_send = working_hist
 
         # One LLM call this run — the --json result line reports it. (A
@@ -2679,7 +2725,15 @@ fun run_turn(history, opts, step) {
                     turn_print(opts, "")
                     post_exec
                 } else {
-                    run_turn(with_repeat_notice(post_exec, hist_opts), meter_opts, step + 1)
+                    # A history SHORTER than the one we handed in was rebuilt
+                    # by compact — its ceiling is cleared, so the ask can fire
+                    # again later instead of staying answered for the run.
+                    rebuilt_now = if (length(post_exec) < length(with_assistant)) { 'true' }
+                                  else { 'false' }
+                    next_opts = if (rebuilt_now == 'true') {
+                        map_put(meter_opts, 'compact_asked', nil)
+                    } else { meter_opts }
+                    run_turn(with_repeat_notice(post_exec, hist_opts), next_opts, step + 1)
                 }
             }
             }}
