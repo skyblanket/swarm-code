@@ -321,6 +321,8 @@ fun main() {
         t_compact_failed_summary_keeps_history(),
         # --json reports real usage, summed from the server
         t_usage_totals_sum_per_reply(),
+        # --- the --json result line ---
+        t_headless_result_reports_usage(),
         # --- the compaction backstop ---
         t_backstop_ceiling_math(),
         t_backstop_notes_ask_names_sections(),
@@ -4268,6 +4270,36 @@ fun t_usage_totals_sum_per_reply() {
     no_tbl = LLM.usage_totals(dead_llm_opts())
     check("usage_totals: no stats table is zero, not nil",
           eqs(map_get(no_tbl, 'prompt_tokens'), 0))
+}
+
+# ------------------------------------------------------------
+# The --json result line
+# ------------------------------------------------------------
+
+# The line the swarm layer paces and bills on: the server's summed usage, the
+# loop's own turn/compaction counts, and real wall time — not estimates.
+fun t_headless_result_reports_usage() {
+    tbl = ets_new()
+    ets_put(tbl, 'usage_prompt_sum', 5000)
+    ets_put(tbl, 'usage_completion_sum', 300)
+    ets_put(tbl, 'usage_total_sum', 5300)
+    counters = ets_new()
+    ets_put(counters, 'turns', 4)
+    ets_put(counters, 'compactions', 1)
+    r = Agent.headless_result('true', "done", %{llm_stats_table: tbl, run_counters: counters},
+                              timestamp() - 12000)
+    s = json_encode(r)
+    tok = bool_and3(string_contains(s, "prompt_tokens") == 'true',
+                    bool_and(string_contains(s, "5000") == 'true',
+                             string_contains(s, "300") == 'true'),
+                    bool_and(string_contains(s, "completion_tokens") == 'true',
+                             string_contains(s, "turns") == 'true'))
+    counts = bool_and3(string_contains(s, "compactions") == 'true',
+                       string_contains(s, "wall_s") == 'true',
+                       bool_and(string_contains(s, "status") == 'true',
+                                string_contains(s, "done") == 'true'))
+    check("--json line: real summed tokens, the loop's turn/compaction counts, and wall_s",
+          bool_and(tok, counts))
 }
 
 # ------------------------------------------------------------

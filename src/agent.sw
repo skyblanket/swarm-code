@@ -52,7 +52,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
         compact_at_percent, compact_ceiling, notes_ask, queued_compact_notes,
-        notes_from_text, profile_to_override]
+        notes_from_text, headless_result, profile_to_override]
 
 # ------------------------------------------------------------
 # Context budget — token-based, sourced from server usage
@@ -734,7 +734,10 @@ fun run_headless(opts, system_prompt_text, prompt, json_mode) {
          else { if (is_slash_prompt(prompt) == 'true') { 'true' } else { 'false' } }
     result_fd = map_get(opts, 'result_fd')
     if (json_mode == 'true') {
-        emit_result(result_fd, headless_result(ok, last_text, opts_h, run_start_ms))
+        # emit_result takes a string — headless_result returns the map, so
+        # encode here. Encoding it inside headless_result would have made the
+        # test able to assert only that a string came back.
+        emit_result(result_fd, json_encode(headless_result(ok, last_text, opts_h, run_start_ms)))
     } else {
         # Diverted (piped) stdout gets the final answer; a terminal already
         # showed it streamed.
