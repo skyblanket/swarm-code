@@ -105,6 +105,7 @@ fun main() {
 
     base_opts = load_opts()
     cwd = resolve_cwd()
+    check_root_env()
 
     Log.init()
     Log.session_start(
@@ -903,6 +904,34 @@ fun resolve_cwd() {
 # sees the primary endpoint — so the refusal is explained up front — and
 # llm.sw applies the same rule at the point of dial to every other URL
 # (fallback, providers[], .profile_override).
+# Fail fast when SWARM_CODE_ROOT is set but unusable. The bash tool cd's
+# into it before every command and PathGuard fences writes to it, so a
+# bad value (typo, deleted worktree, or a $PWD a local shell expanded on
+# the wrong machine — ssh "cd X && ...ROOT=$PWD..." uses the *local* PWD)
+# would otherwise leave every bash call failing with "can't cd to ..."
+# while the model retries the same command forever.
+fun check_root_env() {
+    root_env = getenv("SWARM_CODE_ROOT")
+    if (root_env == nil || string_trim(to_string(root_env)) == "") { "ok" }
+    else {
+        root = string_trim(to_string(root_env))
+        st = file_stat(root)
+        if (st == nil || map_get(st, 'is_dir') != 'true') {
+            print("")
+            print(UI.brand_color() ++ "\e[1m⏺ swarm-code" ++ UI.reset() ++
+                  " refuses to start: SWARM_CODE_ROOT is not a directory.")
+            print("")
+            print(" value : " ++ root)
+            print("")
+            print(" Set it to the absolute path of the card's worktree:")
+            print("   SWARM_CODE_ROOT=/home/sky/.swarm/runs/RUN/wt/NN-card")
+            print(" Beware shells that expand the value on the wrong machine:")
+            print(" ssh \"... SWARM_CODE_ROOT=$PWD ...\" sees the LOCAL $PWD.")
+            sys_exit(1)
+        } else { "ok" }
+    }
+}
+
 fun verify_network_isolation(url, in_alt) {
     bypass = getenv("SWARM_CODE_ALLOW_REMOTE")
     if (bypass == "1") {
