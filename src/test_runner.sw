@@ -326,6 +326,7 @@ fun main() {
         # --- the compaction backstop ---
         t_backstop_ceiling_math(),
         t_backstop_ceiling_reads_the_current_history(),
+        t_backstop_floor_blocks_an_unusable_ceiling(),
         t_backstop_notes_ask_names_sections(),
         t_backstop_reads_queued_compact(),
         t_backstop_notes_from_prose(),
@@ -4287,6 +4288,39 @@ fun t_backstop_ceiling_reads_the_current_history() {
     sub_off = Agent.at_compact_ceiling(99000, 100000, %{is_subagent: 'true'})
     check("backstop: the ceiling reads the current history, and a subagent never trips it",
           bool_and(on == 'true', bool_and(off == 'false', sub_off == 'false')))
+}
+
+# A ceiling below what a rebuilt context costs to exist is not a compaction
+# trigger, it is a misconfiguration, and asking for notes there asks forever:
+# every turn the harness asks, the model keeps working, and the harness asks
+# again. The floor is the system prompt plus the notes the ask demands, so
+# the ceiling can be judged against it before anyone is asked.
+#
+# The assertions hold at any SWARM_CODE_COMPACT_AT: the ceiling is never above
+# its budget, so a floor larger than the budget is unusable at every percent,
+# and a floor under 10% of a 100k budget is usable at every percent.
+fun t_backstop_floor_blocks_an_unusable_ceiling() {
+    big_sp = s_of(40000)
+    floor_big = Agent.rebuild_floor_tokens(%{system_prompt: big_sp})
+    floor_tiny = Agent.rebuild_floor_tokens(%{system_prompt: "hi"})
+    # The floor carries the prompt: a 40k-char prompt is at least 10k tokens.
+    holds_the_prompt = floor_big >= 10000
+    grows_with_it = floor_big > floor_tiny
+    # A prompt that costs more than a 5k-token budget can hold: no percentage
+    # of that budget leaves room for a rebuild.
+    unusable = floor_big > Agent.compact_ceiling(5000)
+    # A small prompt in a roomy budget: every percentage leaves room.
+    usable = floor_tiny < Agent.compact_ceiling(100000)
+    check("backstop: the floor is the prompt plus the ask, so a ceiling under it is unusable",
+          bool_and(bool_and(holds_the_prompt, grows_with_it),
+                   bool_and(unusable, usable)))
+}
+
+# n chars of filler, for a system prompt big enough to cross a low ceiling.
+fun s_of(n) { s_of_from(n, "") }
+
+fun s_of_from(n, acc) {
+    if (n <= 0) { acc } else { s_of_from(n - 10, acc ++ "abcdefghij") }
 }
 
 # ------------------------------------------------------------
