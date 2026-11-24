@@ -42,7 +42,7 @@ import Plan
 import Flows
 import ToolExecutor
 
-export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
+export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS, unread_text_call,
         drop_to_last_clean_user, trailing_turn_incomplete, trim_incomplete,
         looks_like_slash_command, is_known_slash_command, bg_normalize_id,
         get_session_mode, set_session_mode, next_mode, resolve_permission,
@@ -2744,10 +2744,23 @@ fun run_turn(history, opts, step) {
                             }
                         }
                     }
+                } else { if (unread_text_call(visible) == 'true' && text_call_retries(hist_opts) < 3) {
+                    # The reply is a tool call written as text that the server could not
+                    # read (a <tool_call> block with no name, or a malformed one). It is
+                    # not a final answer: ending here reported a card done with a grep as
+                    # its summary. Ask for the call again, up to three times in a row.
+                    turn_print(opts, "  " ++ UI.dim_text("(a tool call came back as unreadable text — asking again)"))
+                    retry = "Your last reply was a tool call written as text, and it could not be read " ++
+                            "(it needs a tool name and its arguments). It was not run. " ++
+                            "Make the call again as a proper tool call, or, if you are finished, " ++
+                            "reply with a short plain summary of what you did."
+                    with_retry = list_append(with_assistant, LLM.new_message_user(retry))
+                    journal_sync(opts, with_retry)
+                    run_turn(with_retry, map_put(hist_opts, 'text_call_retries', text_call_retries(hist_opts) + 1), step + 1)
                 } else {
                     turn_print(opts, "")
                     with_assistant
-                }
+                }}
                 }}
             } else {
                 meter_opts = opts_with_history(hist_opts, with_assistant)
@@ -2773,12 +2786,27 @@ fun run_turn(history, opts, step) {
                             map_put(meter_opts, 'compact_asked', 'true')
                         } else { map_put(meter_opts, 'compact_asked', nil) }
                     } else { meter_opts }
-                    run_turn(with_repeat_notice(post_exec, hist_opts), next_opts, step + 1)
+                    run_turn(with_repeat_notice(post_exec, hist_opts), map_put(next_opts, 'text_call_retries', 0), step + 1)
                 }
             }
             }}
         }
         }
+}
+
+# A final reply that is really a tool call the server returned as text: a
+# <tool_call> block (no name, or a form the template does not use), a
+# <function=...> block, or an inband call:NAME{...} line.
+fun unread_text_call(content) {
+    c = string_trim(to_string(content))
+    if (string_contains(c, "<tool_call>") == 'true' || string_contains(c, "</tool_call>") == 'true' ||
+        string_contains(c, "<function=") == 'true' || string_starts_with(c, "call:") == 'true') { 'true' }
+    else { 'false' }
+}
+
+fun text_call_retries(opts) {
+    n = map_get(opts, 'text_call_retries')
+    if (n == nil) { 0 } else { n }
 }
 
 # ------------------------------------------------------------
