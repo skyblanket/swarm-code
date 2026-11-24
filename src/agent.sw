@@ -2780,7 +2780,9 @@ fun run_turn(history, opts, step) {
                     # its summary. Ask for the call again, up to three times in a row.
                     turn_print(opts, "  " ++ UI.dim_text("(a tool call came back as unreadable text — asking again)"))
                     retry = "Your last reply was a tool call written as text, and it could not be read " ++
-                            "(it needs a tool name and its arguments). It was not run. " ++
+                            "(it needs a tool name and arguments that are valid JSON: inside a JSON string " ++
+                            "every \" is written \\\" and every backslash as two, so C code's \"\" and '\\0' go in " ++
+                            "as \\\"\\\" and '\\\\0'; a smaller edit is easier to get right). It was not run. " ++
                             "Make the call again as a proper tool call, or, if you are finished, " ++
                             "reply with a short plain summary of what you did."
                     with_retry = list_append(with_assistant, LLM.new_message_user(retry))

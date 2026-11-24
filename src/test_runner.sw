@@ -349,6 +349,7 @@ fun main() {
         t_metrics_url(),
         t_notes_ask_lines(),
         t_engine_retry(),
+        t_inband_bad_escape(),
         # --- a fatal 4xx keeps completed work; context overflow retries ---
         t_context_overflow_detection(),
         t_mech_trim_protects_live_user(),
@@ -4852,4 +4853,18 @@ fun t_engine_retry() {
           bool_and3(bool_and(Agent.engine_retry_allowed(h, "1") == 'true', Agent.engine_retry_allowed(h, nil) == 'false'),
                     Agent.engine_retry_allowed(%{}, "1") == 'false',
                     Agent.engine_retry_allowed(map_put(h, 'engine_retries', 6), "1") == 'false'))
+}
+
+# Card 11 (srt1-r2): an edit whose new_string held C's '\0' unescaped parsed
+# as no call at all. The repair doubles only the bad backslashes.
+fun t_inband_bad_escape() {
+    bad = "call:edit{\"path\":\"a.c\",\"old_string\":\"x\",\"new_string\":\"*p = '\\0';\\n\"}"
+    r = LLM.parse_inband_tool_calls(bad)
+    tcs = map_get(r, 'tool_calls')
+    args = if (length(tcs) == 1) { json_decode(map_get(hd(tcs), 'arguments')) } else { nil }
+    ns = if (args == nil) { "" } else { to_string(map_get(args, 'new_string')) }
+    good = LLM.repair_json_escapes("a\\\\b \\n \\\"q")
+    check("inband: C's '\\0' in a call keeps its backslash (the parser dropped it); valid escapes are left alone",
+          bool_and3(length(tcs) == 1, string_contains(ns, "\\0") == 'true',
+                    good == "a\\\\b \\n \\\"q"))
 }

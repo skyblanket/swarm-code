@@ -56,7 +56,7 @@ export [
     routed_collect, maybe_large_context_hint,
     context_window_tokens, context_budget_tokens, budget_for_window, compact_hint, metrics_url_for,
     compaction_ceiling, ceiling_from_setting,
-    response_tools, extract_tool_calls, usage_totals,
+    response_tools, extract_tool_calls, repair_json_escapes, parse_inband_tool_calls, usage_totals,
     status_line, engine_part, waiting_part, engine_max_context,
     last_completion_tokens, last_latency_ms
 ]
@@ -2495,13 +2495,45 @@ fun chat_inband(messages, opts) {
 # %{content: prose_only_no_markers, tool_calls: [%{id, name, arguments}, ...]}.
 # Synthesizes ids since the inband protocol carries none.
 fun parse_inband_tool_calls(text) {
-    raw_calls = parse_gemma_calls(text)
+    # A backslash that starts no JSON escape (C's '\0' in an edit's
+    # new_string) is dropped by the parser without a word: the file got '0'.
+    # Every such backslash is doubled first; valid JSON is unchanged by it.
+    fixed = if (string_contains(to_string(text), "call:") == 'true') {
+        parse_gemma_calls(repair_json_escapes(to_string(text)))
+    } else { nil }
+    raw_calls = if (fixed != nil && length(fixed) > 0) { fixed } else { parse_gemma_calls(text) }
     if (raw_calls == nil || length(raw_calls) == 0) {
         %{content: text, tool_calls: []}
     } else {
         prose = strip_before_call_marker(text)
         tcs = inband_calls_to_internal(raw_calls, 0, [])
         %{content: prose, tool_calls: tcs}
+    }
+}
+
+# Double every backslash that does not start a JSON escape (\" \\ \/ \b \f
+# \n \r \t \u); valid escapes and escaped backslashes are kept as they are.
+fun repair_json_escapes(text) {
+    parts = string_split(text, "\\")
+    if (length(parts) < 2) { text }
+    else { rje_loop(tl(parts), hd(parts)) }
+}
+
+fun rje_loop(parts, acc) {
+    if (length(parts) == 0) { acc }
+    else {
+        p = hd(parts)
+        if (p == "") {
+            # "\\": this backslash and the next one are one escaped backslash.
+            rest = tl(parts)
+            if (length(rest) == 0) { acc ++ "\\\\" }
+            else { rje_loop(tl(rest), acc ++ "\\\\" ++ hd(rest)) }
+        } else {
+            c = string_sub(p, 0, 1)
+            ok = c == "\"" || c == "/" || c == "b" || c == "f" || c == "n" || c == "r" || c == "t" || c == "u"
+            if (ok) { rje_loop(tl(parts), acc ++ "\\" ++ p) }
+            else { rje_loop(tl(parts), acc ++ "\\\\" ++ p) }
+        }
     }
 }
 
