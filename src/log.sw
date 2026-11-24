@@ -34,7 +34,7 @@ export [
     user_input,
     llm_request, llm_response, llm_error,
     tool_call, tool_result,
-    bg_done, bg_stalled, compaction, permission,
+    bg_done, bg_stalled, compaction, permission, usage, status, compacted,
     tail_recent, summarize,
     redact, redact_value
 ]
@@ -45,13 +45,34 @@ fun init() {
     path()
 }
 
+# The server's usage for one reply: what the context cost and what it wrote.
+fun usage(prompt_tokens, completion_tokens) {
+    event(%{type: "usage", prompt: prompt_tokens, completion: completion_tokens})
+}
+
+# The status line the agent was shown this turn (context, engine, own speed).
+fun status(line) {
+    event(%{type: "status", line: line})
+}
+
+# A compaction landed: the notes' size and where they were saved.
+fun compacted(messages_before, messages_after, notes_chars) {
+    event(%{type: "compacted", before: messages_before, after: messages_after, notes_chars: notes_chars})
+}
+
 # Flat events.jsonl — no daily rotation. The old version date-stamped
 # files (events-2026-05-24.jsonl), but computing the date required a
 # shell("date") on every event, and swarmrt's shell() polls every 1s
 # (~1s per Log.* call). Going flat trades pretty-rotation for instant
 # logging. Rotate externally with logrotate if you actually need it.
+#
+# SWARM_CODE_EVENTS names the file instead: a swarm gives each card's agent
+# its own (<card>/events.jsonl), so the UI can read one agent's turns, tools
+# and status lines with their times; agents sharing the flat file interleave.
 fun path() {
-    getenv("HOME") ++ "/.swarm-code/telemetry/events.jsonl"
+    env = getenv("SWARM_CODE_EVENTS")
+    if (env != nil && string_length(string_trim(to_string(env))) > 0) { string_trim(to_string(env)) }
+    else { getenv("HOME") ++ "/.swarm-code/telemetry/events.jsonl" }
 }
 
 # Core writer: serialize a map to JSON + write a single line.

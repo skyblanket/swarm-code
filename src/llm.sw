@@ -2814,6 +2814,7 @@ fun record_usage(opts, usage) {
             ets_put(table, 'prompt_tokens', pt)
             ets_put(table, 'completion_tokens', ct)
             ets_put(table, 'total_tokens', tt)
+            Log.usage(pt, ct)
             # Running sum over every reply this process received — the
             # single keys above hold the LAST reply (that is what the
             # context meter reads). Headless --json reports the sum: a

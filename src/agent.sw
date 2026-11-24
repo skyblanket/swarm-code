@@ -2098,6 +2098,7 @@ fun compact_rebuild(history, result, opts) {
           "tool. Everything not written down here is gone — the files on disk " ++
           "and your git history are still there. Continue the task."
     rebuilt = sys ++ [task] ++ tail ++ [LLM.new_message_user(ctx)]
+    Log.compacted(length(history), length(rebuilt), string_length(notes))
     stats = map_get(opts, 'llm_stats_table')
     if (stats != nil) { ets_put(stats, 'prompt_tokens', nil) } else { 'skip' }
     turn_print(opts, "  " ++ UI.dim_text("(compacted: notes saved, context rebuilt from " ++
@@ -2581,7 +2582,9 @@ fun run_turn(history, opts, step) {
         # Headless stdout was diverted to stderr (main.sw's stdout_to_stderr),
         # so the line lands in the transcript, never in the --json result.
         if (map_get(hist_opts, 'wake_turn') != 'true' && map_get(hist_opts, 'is_subagent') != 'true') {
-            turn_print(hist_opts, "  " ++ UI.dim_text(LLM.status_line(hist_send, hist_opts)))
+            sline = LLM.status_line(hist_send, hist_opts)
+            Log.status(sline)
+            turn_print(hist_opts, "  " ++ UI.dim_text(sline))
         }
         result = LLM.chat(hist_send, opts)
         debug_env = getenv("SWARM_CODE_DEBUG")
