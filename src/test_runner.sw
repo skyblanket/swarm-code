@@ -345,6 +345,10 @@ fun main() {
         t_compact_journal_round_trip(),
         t_compact_registered(),
         t_unread_text_call(),
+        t_compact_hint(),
+        t_metrics_url(),
+        t_notes_ask_lines(),
+        t_engine_retry(),
         # --- a fatal 4xx keeps completed work; context overflow retries ---
         t_context_overflow_detection(),
         t_mech_trim_protects_live_user(),
@@ -4290,10 +4294,10 @@ fun t_usage_totals_sum_per_reply() {
 # server count never decides it — that number described a history a rebuild
 # already replaced, and keeping it as the trigger made one compact fire twice.
 fun t_backstop_ceiling_reads_the_current_history() {
-    # est at the ceiling on a 100k budget, 85% default.
-    on = Agent.at_compact_ceiling(85000, 100000, %{})
-    off = Agent.at_compact_ceiling(84999, 100000, %{})
-    sub_off = Agent.at_compact_ceiling(99000, 100000, %{is_subagent: 'true'})
+    # est at the ceiling on a 100k budget: the 150k default is capped at the budget.
+    on = Agent.at_compact_ceiling(100000, 100000, %{})
+    off = Agent.at_compact_ceiling(99999, 100000, %{})
+    sub_off = Agent.at_compact_ceiling(100000, 100000, %{is_subagent: 'true'})
     check("backstop: the ceiling reads the current history, and a subagent never trips it",
           bool_and(on == 'true', bool_and(off == 'false', sub_off == 'false')))
 }
@@ -4416,13 +4420,15 @@ fun t_backstop_ceiling_math() {
     capped = LLM.ceiling_from_setting("999999", 200000)
     # The percent band owns 1..100; 85 is 85% of the budget.
     percent = LLM.ceiling_from_setting("85", 200000)
-    g1 = bool_and3(to_string(unset) == "170000",
-                   to_string(junk) == "170000",
-                   to_string(zero) == "170000")
+    # Unset is 150k, and never more than the budget.
+    small = LLM.ceiling_from_setting(nil, 100000)
+    g1 = bool_and3(to_string(unset) == "150000",
+                   bool_and(to_string(junk) == "150000", to_string(small) == "100000"),
+                   to_string(zero) == "150000")
     g2 = bool_and3(to_string(tokens) == "30000",
                    to_string(capped) == "200000",
                    to_string(percent) == "170000")
-    check("ceiling: an env over 100 is an absolute token count, 1..100 a percent, unset 85%, capped at the budget",
+    check("ceiling: an env over 100 is an absolute token count, 1..100 a percent, unset 150k, capped at the budget",
           bool_and(g1, g2))
 }
 
@@ -4819,3 +4825,30 @@ fun t_unread_text_call() {
 }
 
 fun join_results(a, b) { if (length(b) == 0) { a } else { join_results(list_append(a, hd(b)), tl(b)) } }
+
+fun t_compact_hint() {
+    check("status line: 'compact soon' from 80% of the ceiling, not below",
+          bool_and3(LLM.compact_hint(79) == nil, LLM.compact_hint(80) != nil, LLM.compact_hint(100) != nil))
+}
+
+fun t_metrics_url() {
+    check("metrics url: a bare /v1 base, a /v1/ path and a chat url all reach /metrics",
+          bool_and3(LLM.metrics_url_for("http://127.0.0.1:8124/v1") == "http://127.0.0.1:8124/metrics",
+                    LLM.metrics_url_for("http://127.0.0.1:8124/v1/chat/completions") == "http://127.0.0.1:8124/metrics",
+                    Agent.engine_models_url("http://127.0.0.1:8124/v1") == "http://127.0.0.1:8124/v1/models"))
+}
+
+# Each heading starts its own line: the ask used to run them together.
+fun t_notes_ask_lines() {
+    a = Agent.notes_ask()
+    check("backstop: every heading in the ask starts a line",
+          bool_and3(string_contains(a, "\n## Goal") == 'true', string_contains(a, "\n## Next") == 'true',
+                    string_contains(a, "and call") == 'true'))
+}
+
+fun t_engine_retry() {
+    h = %{headless: 'true'}
+    check("engine retry: headless only, six in a row",
+          bool_and3(Agent.engine_retry_ok(h) == 'true', Agent.engine_retry_ok(%{}) == 'false',
+                    Agent.engine_retry_ok(map_put(h, 'engine_retries', 6)) == 'false'))
+}

@@ -54,7 +54,7 @@ export [
     retarget_system_prompt,
     inject_context_status, build_status_string,
     routed_collect, maybe_large_context_hint,
-    context_window_tokens, context_budget_tokens, budget_for_window,
+    context_window_tokens, context_budget_tokens, budget_for_window, compact_hint, metrics_url_for,
     compaction_ceiling, ceiling_from_setting,
     response_tools, extract_tool_calls, usage_totals,
     status_line, engine_part, waiting_part, engine_max_context,
@@ -647,7 +647,14 @@ fun status_line(messages, opts) {
     parts = append_if(parts, engine_part(eng, opts))
     parts = append_if(parts, own_speed_part(opts))
     parts = append_if(parts, waiting_part(eng))
+    parts = append_if(parts, compact_hint(tok_used_pct))
     join_with(parts, " · ")
+}
+
+# Past 80% of the ceiling the line says so. Only a hint: the model decides
+# when to compact, and nothing is forced before the backstop.
+fun compact_hint(pct) {
+    if (pct >= 80) { "compact soon: earlier is cheaper" } else { nil }
 }
 
 fun append_if(parts, part) {
@@ -759,9 +766,14 @@ fun endpoint_of(opts) {
 }
 
 # http://host:8124/v1/chat/completions → http://host:8124/metrics
+# http://host:8124/v1 → http://host:8124/metrics (SWARM_CODE_ENDPOINT is often the
+# bare base: the srt1-r2 agents asked for /v1/metrics, got a 404 and never saw
+# the engine's speed)
 fun metrics_url_for(u) {
     k = string_index_of(u, "/v1/")
-    if (k < 0) { u ++ "/metrics" } else { string_sub(u, 0, k) ++ "/metrics" }
+    if (k >= 0) { string_sub(u, 0, k) ++ "/metrics" }
+    else { if (string_ends_with(u, "/v1") == 'true') { string_sub(u, 0, string_length(u) - 3) ++ "/metrics" }
+    else { u ++ "/metrics" }}
 }
 
 # The numbers live at hardware.tok_s and live.waiting on a strata server. A
@@ -863,7 +875,8 @@ fun budget_for_window(window, reserve_cfg, buffer_cfg) {
 # for example 200k; the ceiling lowered to 30k): a value over 100 is an
 # absolute token count, capped at the budget so it can never sit above
 # what the size guard already trims; a value of 1..100 is a percent of
-# the budget. Unset, empty, or unparsable is 85%. An absolute ceiling
+# the budget. Unset, empty, or unparsable is 150k tokens (capped at the
+# budget): the model compacts itself well before it. An absolute ceiling
 # under 100 tokens is meaningless, so the percent band owns 1..100.
 fun compaction_ceiling(budget) {
     ceiling_from_setting(getenv("SWARM_CODE_COMPACT_AT"), budget)
@@ -871,11 +884,15 @@ fun compaction_ceiling(budget) {
 
 # The pure rule, so a test can exercise the token-vs-percent split without
 # touching the process env. raw is the env string or nil.
+fun DEFAULT_CEILING() { 150000 }
+
+fun default_ceiling(budget) { if (DEFAULT_CEILING() > budget) { budget } else { DEFAULT_CEILING() } }
+
 fun ceiling_from_setting(raw, budget) {
-    if (raw == nil) { (budget * 85) / 100 }
+    if (raw == nil) { default_ceiling(budget) }
     else {
         n = parse_positive_int_local(raw, 0, 0, 'false')
-        if (n < 1) { (budget * 85) / 100 }
+        if (n < 1) { default_ceiling(budget) }
         else { if (n > 100) { if (n > budget) { budget } else { n } }
         else { (budget * n) / 100 }}
     }

@@ -42,7 +42,7 @@ import Plan
 import Flows
 import ToolExecutor
 
-export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS, unread_text_call,
+export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS, unread_text_call, engine_models_url, engine_retry_ok,
         drop_to_last_clean_user, trailing_turn_incomplete, trim_incomplete,
         looks_like_slash_command, is_known_slash_command, bg_normalize_id,
         get_session_mode, set_session_mode, next_mode, resolve_permission,
@@ -126,30 +126,17 @@ fun rebuild_floor_tokens(opts) {
 # The ask. The headings are spelled out because the notes are what survives,
 # and a set that only names them comes back rejected by the compact tool.
 fun notes_ask() {
-    "Your context has reached the compaction ceiling. Write your notes and" ++
-    "call compact as the ONLY tool call in this turn — everything not in" ++
-    "the notes is gone after it." ++
-
-
-    "Notes are markdown with these headings, each with real content" ++
-    "under it:" ++
-
-    "## Goal — the task, in one or two lines" ++
-
-    "## Done — what is finished, with commit hashes if you made any" ++
-
-    "## Files — each file you changed and why" ++
-
-    "## Hypothesis — what you believe about the problem right now" ++
-
-    "## Errors — the exact errors with file and line numbers, not a few issues" ++
-
-    "## Next — the single next step" ++
-
-
-    "A heading and its text may share a line '## Goal — finish the" ++
-    "endpoint' or sit on separate lines. Do not repeat the ask: answer" ++
-    "it with the compact call."
+    "Your context has reached the compaction ceiling. Write your notes and " ++
+    "call compact as the ONLY tool call in this turn: everything not in the " ++
+    "notes is gone after it.\n\n" ++
+    "Notes are markdown with these headings, each with real content under it:\n\n" ++
+    "## Goal — the task, in one or two lines\n" ++
+    "## Done — what is finished, with commit hashes if you made any\n" ++
+    "## Files — each file you changed and why\n" ++
+    "## Hypothesis — what you believe about the problem right now\n" ++
+    "## Errors — the exact errors with file and line numbers, not 'a few issues'\n" ++
+    "## Next — the single next step\n\n" ++
+    "Answer with the compact call; do not repeat this ask."
 }
 
 # The harness-side compact: the notes the model wrote, saved and rebuilt
@@ -2096,6 +2083,8 @@ fun compact_rebuild(history, result, opts) {
           "tool. Everything not written down here is gone — the files on disk " ++
           "and your git history are still there. Continue the task."
     rebuilt = sys ++ [task] ++ tail ++ [LLM.new_message_user(ctx)]
+    stats = map_get(opts, 'llm_stats_table')
+    if (stats != nil) { ets_put(stats, 'prompt_tokens', nil) } else { 'skip' }
     turn_print(opts, "  " ++ UI.dim_text("(compacted: notes saved, context rebuilt from " ++
                   to_string(length(history)) ++ " messages to " ++
                   to_string(length(rebuilt)) ++ ")"))
@@ -2616,11 +2605,19 @@ fun run_turn(history, opts, step) {
                       to_string(approx_tokens(shrunk)) ++ " tokens, retrying once)"))
                 journal_sync(opts, shrunk)
                 run_turn(shrunk, map_put(hist_opts, 'ctx_retry', 'true'), step + 1)
+            } else { if (fatal != 'fatal' && engine_retry_ok(hist_opts) == 'true') {
+                # Headless and the call failed after its own retries: the engine
+                # is restarting or gone. Wait for it and send the turn again;
+                # ending here threw the card away (srt1-r2, 07:08).
+                waited = wait_for_engine(opts)
+                turn_print(opts, "  " ++ UI.dim_text("(the engine did not answer" ++ waited_words(waited) ++ "; sending the turn again)"))
+                journal_sync(opts, recovered)
+                run_turn(recovered, bump_engine_retries(hist_opts), step + 1)
             } else {
                 if (fatal == 'fatal') { mark_poison(opts) }
                 journal_sync(opts, recovered)
                 recovered
-            }
+            }}
         } else {
             content = to_string(map_get(result, 'content'))
             tool_calls_v = map_get(result, 'tool_calls')
@@ -2705,6 +2702,20 @@ fun run_turn(history, opts, step) {
                     with_assistant
                 } else {
                 visible = string_trim(content)
+                if (string_length(visible) == 0 && engine_retry_ok(hist_opts) == 'true') {
+                    # Headless, nobody can type 'continue': a reply with no words
+                    # and no calls is a stream the engine cut (a restart ends
+                    # every reply in flight) or a model that stalled. Wait for
+                    # the engine, drop the empty reply and send the turn again,
+                    # with a one-line nudge if the engine never went away.
+                    waited = wait_for_engine(opts)
+                    turn_print(opts, "  " ++ UI.dim_text("(an empty reply" ++ waited_words(waited) ++ "; sending the turn again)"))
+                    again = if (waited > 0) { working_hist }
+                            else { list_append(working_hist, LLM.new_message_user(
+                                "Your last reply had no text and no tool call. Carry on with the card: make your next tool call.")) }
+                    journal_sync(opts, again)
+                    run_turn(again, bump_engine_retries(hist_opts), step + 1)
+                } else {
                 if (string_length(visible) == 0) {
                     last_pt2 = LLM.last_prompt_tokens(opts)
                     if (last_pt2 != nil && last_pt2 > context_budget_tokens() - 2000) {
@@ -2760,7 +2771,7 @@ fun run_turn(history, opts, step) {
                 } else {
                     turn_print(opts, "")
                     with_assistant
-                }}
+                }}}
                 }}
             } else {
                 meter_opts = opts_with_history(hist_opts, with_assistant)
@@ -2786,7 +2797,7 @@ fun run_turn(history, opts, step) {
                             map_put(meter_opts, 'compact_asked', 'true')
                         } else { map_put(meter_opts, 'compact_asked', nil) }
                     } else { meter_opts }
-                    run_turn(with_repeat_notice(post_exec, hist_opts), map_put(next_opts, 'text_call_retries', 0), step + 1)
+                    run_turn(with_repeat_notice(post_exec, hist_opts), map_put(map_put(next_opts, 'text_call_retries', 0), 'engine_retries', 0), step + 1)
                 }
             }
             }}
@@ -2802,6 +2813,47 @@ fun unread_text_call(content) {
     if (string_contains(c, "<tool_call>") == 'true' || string_contains(c, "</tool_call>") == 'true' ||
         string_contains(c, "<function=") == 'true' || string_starts_with(c, "call:") == 'true') { 'true' }
     else { 'false' }
+}
+
+# A headless run waits out an engine that is restarting or gone, up to six
+# times in a row (a turn with tool calls resets the count).
+fun engine_retry_ok(opts) {
+    if (map_get(opts, 'headless') != 'true') { 'false' }
+    else { if (engine_retries(opts) < 6) { 'true' } else { 'false' }}
+}
+
+fun engine_retries(opts) {
+    n = map_get(opts, 'engine_retries')
+    if (n == nil) { 0 } else { n }
+}
+
+fun bump_engine_retries(opts) { map_put(opts, 'engine_retries', engine_retries(opts) + 1) }
+
+# http://host:8124/v1[/chat/completions] → http://host:8124/v1/models
+fun engine_models_url(u) {
+    k = string_index_of(u, "/v1")
+    if (k < 0) { u ++ "/v1/models" } else { string_sub(u, 0, k) ++ "/v1/models" }
+}
+
+# Poll the engine's /v1/models every 10 s, up to 30 min. Returns how long it
+# waited in ms: 0 when it answered at once.
+fun wait_for_engine(opts) {
+    e = map_get(opts, 'endpoint')
+    url = engine_models_url(if (e == nil) { "" } else { to_string(e) })
+    wait_engine_loop(url, timestamp(), 0)
+}
+
+fun wait_engine_loop(url, t0, i) {
+    r = http_request(url, %{method: "GET", timeout_ms: 3000})
+    if ((is_map(r) == 'true' && map_get(r, 'status') == 200) || i >= 180) { timestamp() - t0 }
+    else {
+        sleep(10000)
+        wait_engine_loop(url, t0, i + 1)
+    }
+}
+
+fun waited_words(ms) {
+    if (ms < 1000) { "" } else { ": waited " ++ to_string(ms / 1000) ++ " s for the engine" }
 }
 
 fun text_call_retries(opts) {
