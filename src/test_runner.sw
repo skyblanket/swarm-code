@@ -53,7 +53,7 @@ fun main() {
     print("\e[1mswarm-code test suite\e[0m")
     print("\e[2m─────────────────────\e[0m")
 
-    results = [
+    results_a = [
         t_split_empty(),
         t_split_trailing(),
         t_split_basic(),
@@ -185,7 +185,11 @@ fun main() {
         t_bg_stdin_devnull_no_hang(),
         t_bg_kill_group(),
         t_bg_stall_detector_one_shot(),
-        t_bg_read_key_nil_safe(),
+        t_bg_read_key_nil_safe()
+    ]
+    # A list literal holds at most 256 items in swc (the rest are dropped
+    # without a word), so the suite is two lists joined.
+    results_b = [
         # --- Wave-4 surfaces & discoverability (7 added) ---
         t_slash_shape_command_vs_path(),
         t_known_slash_new_commands(),
@@ -340,6 +344,7 @@ fun main() {
         t_compact_notes_file_keeps_history(),
         t_compact_journal_round_trip(),
         t_compact_registered(),
+        t_unread_text_call(),
         # --- a fatal 4xx keeps completed work; context overflow retries ---
         t_context_overflow_detection(),
         t_mech_trim_protects_live_user(),
@@ -357,6 +362,7 @@ fun main() {
         t_trust_refuses_corrupt_settings(),
         t_json_pretty_round_trips()
     ]
+    results = join_results(results_a, results_b)
 
     passed = sum_list(results, 0)
     total = length(results)
@@ -4799,3 +4805,17 @@ fun t_json_pretty_round_trips() {
           bool_and(string_contains(out, "\n  \"b\": [\n    true,"),
                    eqs(json_encode(json_decode(out)), json_encode(v))))
 }
+
+# Card 08 (srt1-r2) ended "ok" with this as its summary: a nameless call the
+# server handed back as text. It must not count as a final answer.
+fun t_unread_text_call() {
+    card08 = "<tool_call>\n{\"command\":\"grep -n x src/a.c\"}\n</parameter>\n</function>\n</tool_call>"
+    xml = "<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+    inband = "call:bash{\"command\":\"ls\"}"
+    prose = "Fixed the arity check in src/swarmrt_lang.c; all three tests pass."
+    check("unread text call: card 08's nameless block, XML and inband calls are calls; a summary is not",
+          bool_and3(bool_and(Agent.unread_text_call(card08) == 'true', Agent.unread_text_call(xml) == 'true'),
+                    Agent.unread_text_call(inband) == 'true', Agent.unread_text_call(prose) == 'false'))
+}
+
+fun join_results(a, b) { if (length(b) == 0) { a } else { join_results(list_append(a, hd(b)), tl(b)) } }
