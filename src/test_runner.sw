@@ -4848,7 +4848,8 @@ fun t_notes_ask_lines() {
 
 fun t_engine_retry() {
     h = %{headless: 'true'}
-    check("engine retry: headless only, six in a row",
-          bool_and3(Agent.engine_retry_ok(h) == 'true', Agent.engine_retry_ok(%{}) == 'false',
-                    Agent.engine_retry_ok(map_put(h, 'engine_retries', 6)) == 'false'))
+    check("engine retry: headless with SWARM_CODE_WAIT_ENGINE=1 only, six in a row",
+          bool_and3(bool_and(Agent.engine_retry_allowed(h, "1") == 'true', Agent.engine_retry_allowed(h, nil) == 'false'),
+                    Agent.engine_retry_allowed(%{}, "1") == 'false',
+                    Agent.engine_retry_allowed(map_put(h, 'engine_retries', 6), "1") == 'false'))
 }

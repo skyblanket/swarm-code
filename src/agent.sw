@@ -42,7 +42,7 @@ import Plan
 import Flows
 import ToolExecutor
 
-export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS, unread_text_call, engine_models_url, engine_retry_ok,
+export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS, unread_text_call, engine_models_url, engine_retry_allowed,
         drop_to_last_clean_user, trailing_turn_incomplete, trim_incomplete,
         looks_like_slash_command, is_known_slash_command, bg_normalize_id,
         get_session_mode, set_session_mode, next_mode, resolve_permission,
@@ -576,13 +576,28 @@ fun drop_to_last_clean_user(msgs) {
     else { take_first(msgs, idx + 1, []) }
 }
 
+# The live request: the last user message that a person (or the swarm's
+# card prompt) wrote, not one of the harness's own asks. The backstop's
+# notes ask is a user message; when the model did not answer it with notes,
+# the size guard took the ask for the live request and summarized the real
+# task away (integration T24).
 fun last_user_index(msgs, i) {
     if (i < 0) { 0 - 1 }
     else {
         m = nth_at(msgs, i)
-        if (map_get(m, 'role') == 'user') { i }
+        if (map_get(m, 'role') == 'user' && is_harness_ask(m) == 'false') { i }
         else { last_user_index(msgs, i - 1) }
     }
+}
+
+fun is_harness_ask(m) {
+    c = map_get(m, 'content')
+    t = if (c == nil || is_list(c) == 'true') { "" } else { to_string(c) }
+    if (string_starts_with(t, "Your context has reached the compaction ceiling") == 'true' ||
+        string_starts_with(t, "Your last reply was a tool call written as text") == 'true' ||
+        string_starts_with(t, "Your last reply had no text and no tool call") == 'true' ||
+        string_starts_with(t, "Your previous turn was empty") == 'true') { 'true' }
+    else { 'false' }
 }
 
 fun journal_clean(opts) {
@@ -2815,10 +2830,14 @@ fun unread_text_call(content) {
     else { 'false' }
 }
 
-# A headless run waits out an engine that is restarting or gone, up to six
-# times in a row (a turn with tool calls resets the count).
-fun engine_retry_ok(opts) {
-    if (map_get(opts, 'headless') != 'true') { 'false' }
+# A headless run started with SWARM_CODE_WAIT_ENGINE=1 (the swarm sets it)
+# waits out an engine that is restarting or gone, up to six times in a row (a
+# turn with tool calls resets the count). Without it a headless run still
+# fails fast on a dead endpoint.
+fun engine_retry_ok(opts) { engine_retry_allowed(opts, getenv("SWARM_CODE_WAIT_ENGINE")) }
+
+fun engine_retry_allowed(opts, env) {
+    if (map_get(opts, 'headless') != 'true' || env != "1") { 'false' }
     else { if (engine_retries(opts) < 6) { 'true' } else { 'false' }}
 }
 
@@ -2835,25 +2854,25 @@ fun engine_models_url(u) {
     if (k < 0) { u ++ "/v1/models" } else { string_sub(u, 0, k) ++ "/v1/models" }
 }
 
-# Poll the engine's /v1/models every 10 s, up to 30 min. Returns how long it
-# waited in ms: 0 when it answered at once.
+# Poll the engine's /v1/models every 10 s, up to 30 min. Returns how many
+# polls failed: 0 when it answered at once.
 fun wait_for_engine(opts) {
     e = map_get(opts, 'endpoint')
     url = engine_models_url(if (e == nil) { "" } else { to_string(e) })
-    wait_engine_loop(url, timestamp(), 0)
+    wait_engine_loop(url, 0)
 }
 
-fun wait_engine_loop(url, t0, i) {
+fun wait_engine_loop(url, i) {
     r = http_request(url, %{method: "GET", timeout_ms: 3000})
-    if ((is_map(r) == 'true' && map_get(r, 'status') == 200) || i >= 180) { timestamp() - t0 }
+    if ((is_map(r) == 'true' && map_get(r, 'status') == 200) || i >= 180) { i }
     else {
         sleep(10000)
-        wait_engine_loop(url, t0, i + 1)
+        wait_engine_loop(url, i + 1)
     }
 }
 
-fun waited_words(ms) {
-    if (ms < 1000) { "" } else { ": waited " ++ to_string(ms / 1000) ++ " s for the engine" }
+fun waited_words(polls) {
+    if (polls == 0) { "" } else { ": waited about " ++ to_string(polls * 10) ++ " s for the engine" }
 }
 
 fun text_call_retries(opts) {

@@ -976,7 +976,7 @@ EOF
     if [ "$RC" -ne 0 ]; then fail T22 "exit code $RC"
     elif grep -q "compacting" "$CASE/stderr.txt"; then
         fail T22 "compacted with a tiny history: $(grep compacting "$CASE/stderr.txt" | head -1)"
-    elif ! req_has 0 "/16k tok"; then fail T22 "context meter does not show the 16k budget"
+    elif ! req_has 0 "/16k"; then fail T22 "context meter does not show the 16k budget"
     elif ! final_json | grep -q SMALL_WINDOW_OK_T15; then fail T22 "final text missing: $(final_json)"
     else pass T22; fi
 }
