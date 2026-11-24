@@ -51,7 +51,7 @@ export [run, run_headless, subagent_blocked, SUBAGENT_BLOCKED_TOOLS,
         args_malformed, sanitize_tool_calls, turn_cut_reason, refuse_tool_calls,
         headless_answer, compact_history, compact_split, mechanical_trim_ex,
         compact_rebuild, is_compact_result, notes_of_compact_result, compact_tail,
-        compact_at_percent, compact_ceiling, at_compact_ceiling, notes_ask, queued_compact_notes,
+        compact_ceiling, at_compact_ceiling, notes_ask, queued_compact_notes,
         notes_from_text, last_assistant_content, rebuild_floor_tokens, headless_result, profile_to_override]
 
 # ------------------------------------------------------------
@@ -88,17 +88,11 @@ fun compact_target_tokens() { context_budget_tokens() * 70 / 100 }
 # requests waiting" as an alternative trigger; strata's /metrics reports
 # live.waiting but no kv_cache_usage_perc (that is a vLLM metric), so waiting
 # stays on the status line as a signal rather than a trigger.
-fun compact_at_percent() {
-    env = getenv("SWARM_CODE_COMPACT_AT")
-    if (env == nil) { 85 }
-    else {
-        n = to_int(env)
-        if (n == nil) { 85 }
-        else { if (n < 1) { 1 } else { if (n > 100) { 100 } else { n } }}
-    }
-}
-
-fun compact_ceiling(budget_t) { (budget_t * compact_at_percent()) / 100 }
+# The ceiling in tokens, delegating to LLM.compaction_ceiling — the same
+# number the status meter reads, so the meter and the trigger are one rule.
+# The env reads two ways (an absolute token count over 100, or a percent
+# 1..100); the rule and its reasoning live in llm.sw.
+fun compact_ceiling(budget_t) { LLM.compaction_ceiling(budget_t) }
 
 # At the ceiling on the CURRENT history. `est` is an estimate of what we are
 # about to send, never the previous reply's prompt_tokens: after a rebuild the
@@ -2512,8 +2506,8 @@ fun run_turn(history, opts, step) {
         asked = map_get(opts, 'compact_asked')
         warned = map_get(opts, 'ceiling_warned')
         warned_once = if (ceiling_unusable == 'true' && warned != 'true') {
-            turn_print(opts, "  " ++ UI.dim_text("(the " ++ to_string(compact_at_percent()) ++
-                  "% ceiling is " ++ to_string(ceiling) ++ " tokens, under the " ++
+            turn_print(opts, "  " ++ UI.dim_text("(the " ++ to_string(ceiling) ++
+                  " token ceiling is under the " ++
                   to_string(rebuild_floor_tokens(opts)) ++ " a rebuilt context needs. " ++
                   "compact can never clear it: raise SWARM_CODE_COMPACT_AT or the " ++
                   "window. Leaving it to the size guard.)"))
@@ -2532,8 +2526,8 @@ fun run_turn(history, opts, step) {
                 nil
                 } else {
                     turn_print(opts, "  " ++ UI.dim_text("(context at " ++ to_string(effective) ++
-                          " tokens, the " ++ to_string(compact_at_percent()) ++
-                          "% ceiling — asking for notes)"))
+                          " tokens, the " ++ to_string(ceiling) ++
+                          " token ceiling — asking for notes)"))
                     asked_hist = list_append(history, LLM.new_message_user(notes_ask()))
                     journal_sync(opts, asked_hist)
                     asked_hist

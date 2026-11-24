@@ -55,6 +55,7 @@ export [
     inject_context_status, build_status_string,
     routed_collect, maybe_large_context_hint,
     context_window_tokens, context_budget_tokens, budget_for_window,
+    compaction_ceiling, ceiling_from_setting,
     response_tools, extract_tool_calls, usage_totals,
     status_line, engine_part, waiting_part, engine_max_context,
     last_completion_tokens, last_latency_ms
@@ -627,20 +628,22 @@ fun build_status_string(messages, opts) { status_line(messages, opts) }
 # computed locally and always shows.
 fun status_line(messages, opts) {
     eng = engine_metrics(opts)
-    # The denominator is the compaction BUDGET, not the engine's window —
-    # it is the number the backstop and the auto-compactor actually fire on,
-    # so the meter and the trigger stay in step. The window is still named,
-    # because "85% of the budget with 150k left in the window" is the whole
-    # reason a model should compact early rather than wait for the ceiling.
-    tok_budget = context_budget_tokens()
+    # The denominator is the compaction CEILING, not the budget or the engine's
+    # window — it is the number the backstop actually fires on, so ctx 100%
+    # means "compact now", the same meter the trigger reads. With the ceiling
+    # a low absolute count (30k on a 262k window) a budget denominator would
+    # read ctx 15% at the trigger and the model would never see near-full. The
+    # engine's real window is still named, because "30k/30k, window 262k" is
+    # the whole reason to compact early rather than wait for the harness.
+    tok_ceil = compaction_ceiling(context_budget_tokens())
     last_pt = last_prompt_tokens(opts)
     tok_used = if (last_pt != nil) { last_pt } else { rough_token_estimate(messages, 0) }
-    tok_used_pct = (tok_used * 100) / tok_budget
+    tok_used_pct = (tok_used * 100) / tok_ceil
     tok_pos = if (tok_used_pct < 0) { 0 } else { tok_used_pct }
     pct = if (tok_pos > 100) { 100 } else { tok_pos }
     parts = ["ctx " ++ to_string(pct) ++ "% · " ++
-             fmt_k(tok_used) ++ "/" ++ fmt_k(tok_budget)]
-    parts = append_if(parts, window_part(eng, tok_budget))
+             fmt_k(tok_used) ++ "/" ++ fmt_k(tok_ceil)]
+    parts = append_if(parts, window_part(eng, tok_ceil))
     parts = append_if(parts, engine_part(eng, opts))
     parts = append_if(parts, own_speed_part(opts))
     parts = append_if(parts, waiting_part(eng))
@@ -852,6 +855,30 @@ fun budget_for_window(window, reserve_cfg, buffer_cfg) {
     buffer = if (buffer_cfg < quarter) { buffer_cfg } else { quarter }
     b = window - reserve - buffer
     if (b < 1) { 1 } else { b }
+}
+
+# The compaction ceiling in TOKENS — the one number the backstop fires on
+# and the status meter reads against. SWARM_CODE_COMPACT_AT reads two
+# ways, matching the plan's wording for this trigger (a hard ceiling,
+# for example 200k; the ceiling lowered to 30k): a value over 100 is an
+# absolute token count, capped at the budget so it can never sit above
+# what the size guard already trims; a value of 1..100 is a percent of
+# the budget. Unset, empty, or unparsable is 85%. An absolute ceiling
+# under 100 tokens is meaningless, so the percent band owns 1..100.
+fun compaction_ceiling(budget) {
+    ceiling_from_setting(getenv("SWARM_CODE_COMPACT_AT"), budget)
+}
+
+# The pure rule, so a test can exercise the token-vs-percent split without
+# touching the process env. raw is the env string or nil.
+fun ceiling_from_setting(raw, budget) {
+    if (raw == nil) { (budget * 85) / 100 }
+    else {
+        n = parse_positive_int_local(raw, 0, 0, 'false')
+        if (n < 1) { (budget * 85) / 100 }
+        else { if (n > 100) { if (n > budget) { budget } else { n } }
+        else { (budget * n) / 100 }}
+    }
 }
 
 # Estimate token count from char count (≈4 chars/token) for use on

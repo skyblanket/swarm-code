@@ -4395,13 +4395,29 @@ fun t_headless_result_reports_usage() {
 # The compaction backstop — SWARM_CODE_COMPACT_AT
 # ------------------------------------------------------------
 
-# The ceiling is a percentage of the budget, clamped so a typo'd env (0, or
-# 500) cannot make every turn compact or none of them.
+# The ceiling is the same rule the status meter reads, and the env string
+# reads two ways: a token count over 100 (the plan's "hard ceiling, for
+# example 200k", and the run card's "lowered to 30k"), or a percent 1..100.
+# The pure rule is tested here so no test has to touch the process env.
 fun t_backstop_ceiling_math() {
-    c = Agent.compact_ceiling(200000)
-    low = Agent.compact_at_percent()
-    check("backstop: the ceiling is 85% of the budget by default",
-          bool_and(to_string(low) == "85", to_string(c) == "170000"))
+    unset = LLM.ceiling_from_setting(nil, 200000)
+    junk = LLM.ceiling_from_setting("abc", 200000)
+    zero = LLM.ceiling_from_setting("0", 200000)
+    # 30000 reads as an absolute 30k ceiling, not 30000 percent.
+    tokens = LLM.ceiling_from_setting("30000", 200000)
+    # A token ceiling over the budget is capped at the budget, so it can
+    # never sit above what the size guard already trims.
+    capped = LLM.ceiling_from_setting("999999", 200000)
+    # The percent band owns 1..100; 85 is 85% of the budget.
+    percent = LLM.ceiling_from_setting("85", 200000)
+    g1 = bool_and3(to_string(unset) == "170000",
+                   to_string(junk) == "170000",
+                   to_string(zero) == "170000")
+    g2 = bool_and3(to_string(tokens) == "30000",
+                   to_string(capped) == "200000",
+                   to_string(percent) == "170000")
+    check("ceiling: an env over 100 is an absolute token count, 1..100 a percent, unset 85%, capped at the budget",
+          bool_and(g1, g2))
 }
 
 # The ask has to name the sections, because the compact tool rejects a set
