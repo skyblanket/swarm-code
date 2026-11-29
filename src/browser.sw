@@ -504,12 +504,12 @@ fun escape_js_string(s) {
 fun js_esc_loop(s, i, acc) {
     if (i >= string_length(s)) { acc }
     else {
-        ch = string_sub(s, i, 1)
+        ch = Util.char_at(s, i)   # whole UTF-8 char: a 1-byte cut of one is ""
         esc = if (ch == "\\") { "\\\\" }
               else { if (ch == "\"") { "\\\"" }
               else { if (ch == "\n") { "\\n" }
               else { if (ch == "\r") { "\\r" }
               else { ch }}}}
-        js_esc_loop(s, i + 1, acc ++ esc)
+        js_esc_loop(s, i + string_length(ch), acc ++ esc)
     }
 }

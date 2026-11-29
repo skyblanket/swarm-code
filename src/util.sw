@@ -9,13 +9,50 @@ module Util
 # Agent/Config/Tools). Keeping these here means a bug fix lands
 # once, not 8 times.
 
-export [shell_q, noninteractive_wrap, no_stdin, join_all, json_args_well_formed, json_pretty]
+export [shell_q, noninteractive_wrap, no_stdin, join_all, json_args_well_formed, json_pretty,
+        byte_sub, char_len, char_at]
 
 # POSIX-safe single-quote wrap. Replaces `'` with `'\''` (close,
 # escape, reopen) so the result is always safe to splice into a
 # shell command line.
 fun shell_q(s) {
     "'" ++ string_replace(s, "'", "'\\''") ++ "'"
+}
+
+# ------------------------------------------------------------
+# Byte- and character-exact slicing
+# ------------------------------------------------------------
+# string_sub/string_truncate offsets are bytes, but since swarmrt #170 a
+# cut never splits a UTF-8 character: the start moves forward and the end
+# back to a character boundary. So string_sub(s, i, 1) on a multi-byte
+# character is "", and a head/tail split inside one loses it.
+#
+# byte_sub: the EXACT bytes [start, start+len), even half a character —
+# for byte buffering (stream chunks, a partial line held for the next
+# read). Built on the bytes builtins: O(string_length(s)) per call, so
+# keep it out of per-byte loops over long strings.
+fun byte_sub(s, start, len) {
+    bytes_to_string(byte_slice(string_to_bytes(to_string(s)), start, len))
+}
+
+# Byte length of the UTF-8 character whose lead byte is at i: 1 for ASCII,
+# a stray continuation byte, or i out of range; 2-4 from the lead byte.
+fun char_len(s, i) {
+    b = codepoint_at(s, i)
+    if (b < 192) { 1 }
+    else { if (b >= 240) { 4 }
+    else { if (b >= 224) { 3 }
+    else { 2 }}}
+}
+
+# The whole character starting at byte i, exactly char_len(s, i) bytes
+# (fewer at the end of s). Lets a byte walk copy text through intact:
+# read char_at(s, i), then step i + char_len(s, i). A malformed sequence
+# comes back as its raw bytes, never "".
+fun char_at(s, i) {
+    n = char_len(s, i)
+    c = string_sub(s, i, n)
+    if (string_length(c) == n) { c } else { byte_sub(s, i, n) }
 }
 
 # ------------------------------------------------------------

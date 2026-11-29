@@ -623,7 +623,9 @@ fun highlight_code(line, lang) {
 fun hl_scan(s, i, n, kws, cmt, word, acc) {
     if (i >= n) { acc ++ flush_word(word, kws) }
     else {
-        ch = string_sub(s, i, 1)
+        # Whole UTF-8 character: a 1-byte cut of a multi-byte one is ""
+        # (swarmrt #170), which would drop it from the line.
+        ch = Util.char_at(s, i)
         if (is_ident_char(ch) == 'true') {
             hl_scan(s, i + 1, n, kws, cmt, word ++ ch, acc)
         } else {
@@ -639,7 +641,7 @@ fun hl_scan(s, i, n, kws, cmt, word, acc) {
             } else { if (cmt != "" && is_comment_at(s, i, n, cmt) == 'true') {
                 acc2 ++ UI.grey_text() ++ string_sub(s, i, n - i) ++ UI.reset()
             } else {
-                hl_scan(s, i + 1, n, kws, cmt, "", acc2 ++ ch)
+                hl_scan(s, i + string_length(ch), n, kws, cmt, "", acc2 ++ ch)
             }}
         }
     }
@@ -1211,8 +1213,9 @@ fun inline_loop(s, i, acc) {
                 inline_loop(s, us_close + 1, acc ++ "\e[3m" ++ us_inner ++ UI.reset())
             }
         } else {
-            ch = string_sub(s, i, 1)
-            inline_loop(s, i + 1, acc ++ ch)
+            # Whole UTF-8 character (a 1-byte cut of one is "").
+            ch = Util.char_at(s, i)
+            inline_loop(s, i + string_length(ch), acc ++ ch)
         }}}}}}}}
     }
 }

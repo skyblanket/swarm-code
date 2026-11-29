@@ -1042,12 +1042,12 @@ fun ensure_parent_dirs(path) {
 fun mkdir_walk(p, i, acc) {
     if (i >= string_length(p)) { 'ok' }
     else {
-        ch = string_sub(p, i, 1)
+        ch = Util.char_at(p, i)   # whole UTF-8 char: a 1-byte cut of one is ""
         if (ch == "/") {
             if (string_length(acc) > 0) { file_mkdir(acc) }
             mkdir_walk(p, i + 1, acc ++ "/")
         } else {
-            mkdir_walk(p, i + 1, acc ++ ch)
+            mkdir_walk(p, i + string_length(ch), acc ++ ch)
         }
     }
 }
@@ -1321,8 +1321,11 @@ fun normalized_edit(original, old_s, new_s, replace_all) {
                 orig_start = map_norm_to_orig(original, pos_n)
                 orig_end   = map_norm_to_orig(original, end_n)
                 olen = string_length(original)
-                string_sub(original, 0, orig_start) ++ new_s ++
-                    string_sub(original, orig_end, olen - orig_end)
+                # Exact bytes: string_sub snaps a cut to a UTF-8 boundary
+                # (swarmrt #170), so in a non-UTF-8 file (a Latin-1 0xB0
+                # right after the match) the tail would lose that byte.
+                Util.byte_sub(original, 0, orig_start) ++ new_s ++
+                    Util.byte_sub(original, orig_end, olen - orig_end)
             }
         }
     }

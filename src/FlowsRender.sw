@@ -46,8 +46,10 @@ fun teal_info()  { "\e[38;2;86;182;194m"  }   # #56b6c2
 fun pad_right(s, width) {
     len = string_length(s)
     if (len >= width) {
-        if (width <= 1) { string_sub(s, 0, 1) }
-        else { string_sub(s, 0, width - 1) ++ " " }
+        # A cut never splits a UTF-8 character (swarmrt #170), so it can
+        # come back short of the budget: pad it up to width bytes.
+        cut = if (width <= 1) { string_sub(s, 0, 1) } else { string_sub(s, 0, width - 1) ++ " " }
+        cut ++ pad_spaces(width - string_length(cut), "")
     } else {
         s ++ pad_spaces(width - len, "")
     }

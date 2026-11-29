@@ -443,7 +443,8 @@ fun all_chars_in(s, allowed) { aci_loop(s, allowed, 0, string_length(s)) }
 
 fun aci_loop(s, allowed, i, n) {
     if (i >= n) { 'true' }
-    else { if (string_contains(allowed, string_sub(s, i, 1)) == 'true') { aci_loop(s, allowed, i + 1, n) }
+    # Whole UTF-8 char: a 1-byte cut of one is "", which every set "contains".
+    else { if (string_contains(allowed, Util.char_at(s, i)) == 'true') { aci_loop(s, allowed, i + 1, n) }
     else { 'false' }}
 }
 

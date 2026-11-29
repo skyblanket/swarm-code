@@ -238,6 +238,7 @@ fun main() {
         # --- test-phase gap fills (4 added) ---
         t_sf_stream_vs_batch_random(),
         t_sf_utf8_midchar_split(),
+        t_utf8_cut_sites(),
         t_stream_timeout_after_activity(),
         # --- fixer wave: review-finding regression locks (7 added) ---
         t_stream_activity_rearms_deadline(),
@@ -2575,7 +2576,7 @@ fun sf_feed_chunks(tbl, doc, size, i, acc) {
     if (i >= n) { acc }
     else {
         take = if (i + size > n) { n - i } else { size }
-        ret = Markdown.stream_feed(tbl, string_sub(doc, i, take))
+        ret = Markdown.stream_feed(tbl, Util.byte_sub(doc, i, take))
         acc2 = if (ret == nil) { acc } else { acc ++ to_string(ret) ++ "\n" }
         sf_feed_chunks(tbl, doc, size, i + take, acc2)
     }
@@ -3002,7 +3003,7 @@ fun sf_feed_random(tbl, doc, seed, i, acc) {
         s2 = sf_lcg_next(seed)
         size = (s2 % 16) + 1
         take = if (i + size > n) { n - i } else { size }
-        ret = Markdown.stream_feed(tbl, string_sub(doc, i, take))
+        ret = Markdown.stream_feed(tbl, Util.byte_sub(doc, i, take))
         acc2 = if (ret == nil) { acc } else { acc ++ to_string(ret) ++ "\n" }
         sf_feed_random(tbl, doc, s2, i + take, acc2)
     }
@@ -3028,9 +3029,9 @@ fun t_sf_stream_vs_batch_random() {
     check("stream_feed: stream == batch for 3 seeded random chunkings", ok)
 }
 
-# string_sub is BYTE-oriented, so 1-byte chunking splits every
-# multi-byte UTF-8 char mid-sequence — exactly what network chunk
-# boundaries do. The feed buffers raw bytes until a line boundary, so
+# 1-byte chunking (exact bytes via Util.byte_sub: string_sub never
+# splits a character since swarmrt #170) splits every multi-byte UTF-8
+# char mid-sequence — exactly what network chunk boundaries do. The feed buffers raw bytes until a line boundary, so
 # the reassembled render must equal the batch render.
 fun t_sf_utf8_midchar_split() {
     doc = "café **naïve** 世界 🌏\n\nsecond ✓ para\n"
@@ -3507,6 +3508,33 @@ fun t_endpoint_gate_locals_allowed() {
         "https://node.tailnet.ts.net", "http://[fd12:3456::1]:8000",
         "http://[fe80::1]", "http://127.0.0.1:8000/v1?q=a@b"], 'true')
     check("network gate: loopback, RFC1918, CGNAT, ULA, .local, .ts.net, bare names pass", ok)
+}
+
+# swarmrt #170: string_sub never splits a UTF-8 character, so a 1-byte
+# cut of a multi-byte one is "". The byte walks that copy text through
+# step by whole characters (Util.char_at); splices that must keep every
+# byte (the edit tool's fold-quotes path) use Util.byte_sub.
+fun t_utf8_cut_sites() {
+    deg = bytes_to_string(bytes_from_ints([176]))          # Latin-1 °: a lone 0x80-0xBF byte
+    orig = "say ‘hi’" ++ deg ++ " ok\n"
+    edited = Tools.normalized_edit(orig, "say 'hi'", "say \"hi\"", 'false')
+    dir = "/tmp/swc_utf8_cut_café"
+    Tools.ensure_parent_dirs(dir ++ "/sub/f.txt")
+    made = file_exists(dir ++ "/sub")
+    inl = Markdown.render_inline("café **naïve** 世界 ✓")
+    shell("rm -rf " ++ Util.shell_q(dir))
+    ok = sec_all([
+        eqs(Util.byte_sub("é", 0, 1) ++ Util.byte_sub("é", 1, 1), "é"),
+        eqs(Util.char_at("a世b", 1), "世"),
+        eqs(Util.char_at(deg ++ "x", 0), deg),
+        bool_and3(string_contains(inl, "café "), string_contains(inl, "naïve"), string_contains(inl, " 世界 ✓")),
+        string_contains(Markdown.highlight_code("let s = 1 // ünïcode", "rust"), "ünïcode"),
+        eqs(UI.capitalize_first("élan"), "élan"),
+        eqs(UI.title_sanitize("日本\e語"), "日本語"),
+        eqs(Config.endpoint_host("http://sushí:8000/v1"), nil),
+        eqs(edited, "say \"hi\"" ++ deg ++ " ok\n"),
+        made])
+    check("UTF-8 cuts (#170): byte walks keep multi-byte chars, edit splice keeps raw bytes", ok)
 }
 
 fun t_endpoint_host_parse() {

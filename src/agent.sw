@@ -4441,6 +4441,5 @@ fun is_known_slash_command(cmd) {
     else { if (cmd == "/untrust") { 'true' }
     else { if (cmd == "/expand") { 'true' }
     else { 'false' }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
-}
 
 # (preview_string and string_to_atom moved earlier — see below)

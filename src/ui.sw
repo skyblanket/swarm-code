@@ -290,8 +290,9 @@ fun tool_header_str(name, args_preview) {
 fun capitalize_first(s) {
     if (string_length(s) == 0) { "" }
     else {
-        first = string_sub(s, 0, 1)
-        rest = string_sub(s, 1, string_length(s) - 1)
+        first = Util.char_at(s, 0)   # whole UTF-8 char, so the split loses nothing
+        n = string_length(first)
+        rest = string_sub(s, n, string_length(s) - n)
         string_upper(first) ++ rest
     }
 }
@@ -662,7 +663,7 @@ fun set_title(s) {
 # Strip C0 control bytes + DEL from the title text: a pasted ESC/BEL in
 # the user's prompt would otherwise corrupt or terminate the OSC 2
 # sequence and leak raw bytes to the terminal. UTF-8 high bytes pass
-# through untouched (byte-wise walk keeps multibyte chars intact).
+# through untouched (the walk steps by whole UTF-8 characters).
 fun title_sanitize(s) {
     title_san_loop(to_string(s), 0, "")
 }
@@ -670,10 +671,10 @@ fun title_sanitize(s) {
 fun title_san_loop(s, i, acc) {
     if (i >= string_length(s)) { acc }
     else {
-        ch = string_sub(s, i, 1)
-        o = ord(ch)
+        ch = Util.char_at(s, i)
+        o = codepoint_at(s, i)
         keep = if (o < 32 || o == 127) { 'false' } else { 'true' }
-        title_san_loop(s, i + 1, if (keep == 'true') { acc ++ ch } else { acc })
+        title_san_loop(s, i + string_length(ch), if (keep == 'true') { acc ++ ch } else { acc })
     }
 }
 
@@ -702,38 +703,11 @@ fun title_last(lst, acc) {
     }
 }
 
+# string_sub never splits a UTF-8 character (swarmrt #170), so the clip
+# never carries invalid bytes into the title.
 fun title_clip(s, n) {
     if (string_length(s) <= n) { s }
-    else { title_trim_partial(string_sub(s, 0, n)) ++ "…" }
-}
-
-# string_sub is BYTE-oriented, so a clip can split a UTF-8 codepoint —
-# drop any incomplete trailing sequence (mirror of the runtime's
-# _sw_utf8_trim_incomplete) so the title never carries invalid bytes.
-fun title_trim_partial(s) {
-    len = string_length(s)
-    cont = count_trailing_cont(s, len, 0)
-    if (cont >= len) { "" }
-    else {
-        lead_i = len - cont - 1
-        o = ord(string_sub(s, lead_i, 1))
-        need = if (o < 128) { 1 }
-               else { if (o >= 240) { 4 }
-               else { if (o >= 224) { 3 }
-               else { if (o >= 192) { 2 }
-               else { 1 }}}}
-        have = 1 + cont
-        if (have >= need) { s } else { string_sub(s, 0, lead_i) }
-    }
-}
-
-fun count_trailing_cont(s, len, acc) {
-    i = len - acc - 1
-    if (i < 0) { acc }
-    else {
-        o = ord(string_sub(s, i, 1))
-        if (o >= 128 && o < 192) { count_trailing_cont(s, len, acc + 1) } else { acc }
-    }
+    else { string_sub(s, 0, n) ++ "…" }
 }
 
 # Short format: "3.7k" (no " tokens" suffix) for the budget display
@@ -1377,8 +1351,13 @@ fun pad_right(s, width) {
     if (len > width) {
         # Truncated — mark it with an ellipsis in the last column so a
         # clipped name/role reads as clipped, not as a real short value.
+        # A cut never splits a UTF-8 character (swarmrt #170), so it can
+        # come back short: pad the head up to width - 1 bytes.
         if (width <= 1) { "…" }
-        else { string_sub(s, 0, width - 1) ++ "…" }
+        else {
+            head = string_sub(s, 0, width - 1)
+            head ++ s_pad(width - 1 - string_length(head), "") ++ "…"
+        }
     } else {
         s ++ s_pad(width - len, "")
     }
