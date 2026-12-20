@@ -929,7 +929,7 @@ fun check_root_env() {
             print(" value : " ++ root)
             print("")
             print(" Set it to the absolute path of the card's worktree:")
-            print("   SWARM_CODE_ROOT=/home/sky/.swarm/runs/RUN/wt/NN-card")
+            print("   SWARM_CODE_ROOT=/path/to/worktree")
             print(" Beware shells that expand the value on the wrong machine:")
             print(" ssh \"... SWARM_CODE_ROOT=$PWD ...\" sees the LOCAL $PWD.")
             sys_exit(1)
